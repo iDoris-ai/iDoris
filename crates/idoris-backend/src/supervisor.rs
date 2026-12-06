@@ -347,6 +347,24 @@ impl SupervisorHandle {
             .map_err(|_| BackendError::supervisor_unavailable())?
     }
 
+    /// Admit a streamed chat exactly like [`Self::chat`] (same admission checks, same
+    /// concurrent-call permit, `inflight += 1`) and open it via
+    /// [`RuntimeAdapter::open_chat_stream`]. `chat_call_timeout` bounds only the wait for the
+    /// response headers; after that each chunk is bounded by `stream_idle_timeout`.
+    ///
+    /// The model stays in flight — not evictable, its deferred unload held — until the returned
+    /// stream has ended or been dropped; only then is `ChatDone` sent (and `last_used_seq` bumped, so
+    /// idleness counts from the end of the stream).
+    pub async fn open_chat_stream(
+        &self,
+        req: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<crate::types::ChatStream, BackendError> {
+        // SKELETON: implemented in the backend half of feat/supervisor-stream.
+        let _ = (req, cancel);
+        Err(BackendError::invalid_request("open_chat_stream is not implemented yet"))
+    }
+
     pub async fn load(
         &self,
         id: impl Into<String>,

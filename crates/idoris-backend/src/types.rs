@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::BackendError;
+
 /// A model entry a backend can serve (capacity is part of the interface,
 /// 06 §10.8).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,4 +88,29 @@ pub struct ChatResponse {
 pub struct NativeCompletionRequest {
     pub messages: Vec<serde_json::Value>,
     pub parameters: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One chunk of a streamed completion: the upstream SSE bytes, forwarded unchanged.
+pub type ChatStreamChunk = Result<bytes::Bytes, BackendError>;
+
+/// A streamed completion whose upstream answered 2xx (wire contract 1.4.0, on_demand `stream=true`).
+///
+/// The headers have arrived; `body` yields the upstream SSE bytes **unchanged**, in order. It ends
+/// with `None` after the upstream EOF, or after one `Err` (read failure, idle timeout, cancellation).
+/// Dropping the stream cancels the upstream request. While a `ChatStream` returned by
+/// [`crate::SupervisorHandle::open_chat_stream`] is alive the model counts as in flight (excluded
+/// from eviction and deferred unload); the in-flight count is released only after the stream ends
+/// or is dropped.
+pub struct ChatStream {
+    /// The upstream `Content-Type`, when it sent one.
+    pub content_type: Option<String>,
+    pub body: std::pin::Pin<Box<dyn futures_core::Stream<Item = ChatStreamChunk> + Send>>,
+}
+
+impl std::fmt::Debug for ChatStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatStream")
+            .field("content_type", &self.content_type)
+            .finish_non_exhaustive()
+    }
 }

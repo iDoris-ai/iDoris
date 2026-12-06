@@ -41,7 +41,7 @@ use idoris_contracts::LoadPolicy;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::BackendError;
-use crate::types::{BackendStatus, ChatRequest, ChatResponse, ModelInfo};
+use crate::types::{BackendStatus, ChatRequest, ChatResponse, ChatStream, ModelInfo};
 
 /// How far past its declared [`RuntimeAdapter::load_timeout`] a load may run, at most: the confirmation of
 /// an accepted load (for oMLX the pin and the state verification) is given at least this long, or
@@ -223,4 +223,25 @@ pub trait RuntimeAdapter: Send + Sync {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<ChatResponse, BackendError>;
+
+    /// The streaming form of [`Self::chat`] (wire contract 1.4.0, on_demand `stream=true`). `req`
+    /// carries `native` with `stream: true` in its parameters; the adapter forwards it unchanged.
+    ///
+    /// Returns once the upstream **response headers** have arrived: a non-2xx answer, a transport
+    /// failure or `cancel` firing before that is an `Err`, and nothing was streamed. After `Ok`, the
+    /// returned body yields the upstream SSE bytes unchanged; it must stop reading and drop the
+    /// upstream connection when `cancel` fires or the stream is dropped. The same "refuse a model
+    /// that is not actually loaded" rule as [`Self::chat`] applies.
+    ///
+    /// The default answers [`BackendError::InvalidRequest`]: this backend cannot stream.
+    async fn open_chat_stream(
+        &self,
+        req: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<ChatStream, BackendError> {
+        let _ = (req, cancel);
+        Err(BackendError::invalid_request(
+            "streaming is not supported by this backend; retry with stream=false",
+        ))
+    }
 }
