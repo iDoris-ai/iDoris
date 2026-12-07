@@ -35,4 +35,11 @@
 /// and the discovery file's `contract_version` — is `1.3.0` (spec §2.11). **Callers should still
 /// detect the new fields by whether they are present in the response rather than by comparing the
 /// version number**, which keeps them working against pre-release builds of the same revision.
-pub const CONTRACT_VERSION: &str = "1.3.0";
+///
+/// `1.4.0`: additive only. `POST /v1/chat/completions` with `stream=true` on an
+/// on_demand/Supervisor (non-resident) candidate now opens an SSE stream forwarded byte-for-byte
+/// from the upstream, terminated by the upstream's `data: [DONE]` (an aborted upstream yields one
+/// `data: {"error":{"type":"upstream_stream_aborted",...}}` frame instead); `stream_options` is
+/// accepted with it, restricted to `{"include_usage": bool}`. Every 1.3.x field and behavior is
+/// unchanged.
+pub const CONTRACT_VERSION: &str = "1.4.0";

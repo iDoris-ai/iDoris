@@ -21,7 +21,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RuntimeAdapter;
 use crate::error::BackendError;
-use crate::types::{BackendStatus, ChatRequest, ChatResponse, ModelInfo, Pressure};
+use crate::types::{BackendStatus, ChatRequest, ChatResponse, ChatStream, ModelInfo, Pressure};
+
+/// One step of a scripted [`RuntimeAdapter::open_chat_stream`] body.
+#[derive(Debug, Clone)]
+pub enum MockStreamStep {
+    /// Pause before the next step. The stream stays open, so the model stays in flight.
+    Wait(Duration),
+    /// One upstream chunk, forwarded unchanged.
+    Chunk(Vec<u8>),
+}
 
 /// One scripted result for a `load()` call. Consumed in order from the
 /// per-model queue set by [`MockAdapter::set_load_script`]; once the queue
@@ -59,6 +68,8 @@ struct ModelScript {
     unload_delay: Duration,
     unload_outcomes: VecDeque<UnloadOutcome>,
     chat_delay: Duration,
+    stream_header_delay: Duration,
+    stream_steps: Option<Vec<MockStreamStep>>,
 }
 
 struct MockState {
@@ -179,6 +190,20 @@ impl MockAdapter {
     pub fn set_chat_delay(&self, id: &str, delay: Duration) {
         if let Ok(mut state) = self.state.lock() {
             Self::script_mut(&mut state, id).chat_delay = delay;
+        }
+    }
+
+    /// How long [`RuntimeAdapter::open_chat_stream`] waits before returning headers.
+    pub fn set_stream_header_delay(&self, id: &str, delay: Duration) {
+        if let Ok(mut state) = self.state.lock() {
+            Self::script_mut(&mut state, id).stream_header_delay = delay;
+        }
+    }
+
+    /// Body produced after the headers. `None` (the default) is a single `mock stream` chunk.
+    pub fn set_stream_script(&self, id: &str, steps: Vec<MockStreamStep>) {
+        if let Ok(mut state) = self.state.lock() {
+            Self::script_mut(&mut state, id).stream_steps = Some(steps);
         }
     }
 
@@ -406,5 +431,143 @@ impl RuntimeAdapter for MockAdapter {
             model: req.model,
             content: format!("mock reply to: {last_user_message}"),
         })
+    }
+
+    async fn open_chat_stream(
+        &self,
+        req: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<ChatStream, BackendError> {
+        if cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        let (header_delay, steps) = {
+            let mut state = self.lock()?;
+            if !state.catalog.iter().any(|model| model.id == req.model) {
+                return Err(BackendError::model_not_found(&req.model));
+            }
+            if !state.loaded.iter().any(|loaded| loaded == &req.model) {
+                return Err(BackendError::model_unavailable(&req.model));
+            }
+            let script = Self::script_mut(&mut state, &req.model);
+            let header_delay = script.stream_header_delay;
+            let steps = script
+                .stream_steps
+                .clone()
+                .unwrap_or_else(|| vec![MockStreamStep::Chunk(b"mock stream".to_vec())]);
+            (header_delay, steps)
+        };
+        if !header_delay.is_zero() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(BackendError::cancelled()),
+                _ = tokio::time::sleep(header_delay) => {}
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let produce_cancel = cancel.clone();
+        tokio::spawn(async move {
+            for step in steps {
+                match step {
+                    MockStreamStep::Wait(delay) => {
+                        tokio::select! {
+                            biased;
+                            _ = produce_cancel.cancelled() => break,
+                            () = tx.closed() => break,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    MockStreamStep::Chunk(bytes) => {
+                        let delivered = tokio::select! {
+                            biased;
+                            _ = produce_cancel.cancelled() => false,
+                            () = tx.closed() => false,
+                            send_result = tx.send(Ok(bytes::Bytes::from(bytes))) => send_result.is_ok(),
+                        };
+                        if !delivered {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(ChatStream::from_receiver(
+            Some("text/event-stream".to_string()),
+            rx,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    fn request(model: &str) -> ChatRequest {
+        ChatRequest {
+            native: None,
+            model: model.to_string(),
+            messages: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn open_chat_stream_rejects_a_model_the_engine_has_not_loaded() {
+        let adapter = MockAdapter::new(vec![ModelInfo {
+            id: "a".to_string(),
+            memory_gb: 1.0,
+        }]);
+        let unknown = adapter
+            .open_chat_stream(request("missing"), CancellationToken::new())
+            .await
+            .expect_err("unknown id");
+        assert_eq!(unknown.reason_code(), "model_not_found");
+        let unloaded = adapter
+            .open_chat_stream(request("a"), CancellationToken::new())
+            .await
+            .expect_err("catalog id that is not loaded");
+        assert_eq!(unloaded.reason_code(), "model_unavailable");
+    }
+
+    #[tokio::test]
+    async fn open_chat_stream_yields_the_scripted_chunks() {
+        let adapter = MockAdapter::new(vec![ModelInfo {
+            id: "a".to_string(),
+            memory_gb: 1.0,
+        }]);
+        adapter.load("a", None).await.expect("load");
+        adapter.set_stream_script(
+            "a",
+            vec![
+                MockStreamStep::Chunk(b"one".to_vec()),
+                MockStreamStep::Chunk(b"two".to_vec()),
+            ],
+        );
+        let mut stream = adapter
+            .open_chat_stream(request("a"), CancellationToken::new())
+            .await
+            .expect("stream");
+        assert_eq!(stream.content_type.as_deref(), Some("text/event-stream"));
+        let first = std::future::poll_fn(|cx| stream.body.as_mut().poll_next(cx))
+            .await
+            .expect("chunk")
+            .expect("ok");
+        assert_eq!(first.as_ref(), b"one");
+        let second = std::future::poll_fn(|cx| stream.body.as_mut().poll_next(cx))
+            .await
+            .expect("chunk")
+            .expect("ok");
+        assert_eq!(second.as_ref(), b"two");
+        assert!(
+            std::future::poll_fn(|cx| stream.body.as_mut().poll_next(cx))
+                .await
+                .is_none()
+        );
     }
 }

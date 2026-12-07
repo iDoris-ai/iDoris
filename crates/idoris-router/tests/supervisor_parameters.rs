@@ -113,9 +113,12 @@ async fn stream_validation_precedes_parameter_validation() {
         ..AppState::default()
     });
 
+    // `stream: true` is valid since wire 1.4.0, so the unsupported `temperature` is what it reports;
+    // a malformed `stream` still wins over the parameter check.
     for (stream, expected_reason) in [
-        (false, "unsupported_parameter"),
-        (true, "unsupported_stream"),
+        (json!(false), "unsupported_parameter"),
+        (json!(true), "unsupported_parameter"),
+        (json!("true"), "unsupported_stream"),
     ] {
         let response = app
             .clone()

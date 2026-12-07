@@ -14,7 +14,7 @@ const routerPkg = JSON.parse(readFileSync(join(testsDir, "..", "package.json"), 
 // 标注的那个值"这件事。规范当前定的版本见
 // crates/idoris-contracts/src/version.rs 的 1.1.0/1.2.0/1.3.0 说明（/capabilities 选项字段、
 // X-iDoris-Headroom-Breach 请求头）。
-const EXPECTED_CONTRACT_VERSION = "1.3.0";
+const EXPECTED_CONTRACT_VERSION = "1.4.0";
 
 let running: Router | undefined;
 

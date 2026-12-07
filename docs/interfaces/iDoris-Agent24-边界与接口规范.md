@@ -1,5 +1,7 @@
 # iDoris × Agent24 分工边界与接口数据规范
 
+> **文档修订 1.8（wire 1.4.0，2026-12-06；Agent24 agent24-da 同日确认）**：on_demand（Supervisor）模型支持 `stream=true`，新增 §2.13，只增不改。依据是 Agent24 聊天改流式的需求（jason 2026-12-06 同意）。被取代的只有 §2.5 的一句「近期 Agent24 接入不做流式」（原文保留并注明）。`CONTRACT_VERSION` 升为 `1.4.0`，Rust、TS 与 conformance 三处一致；调用方以 `contract_version >= 1.4.0` 判断可以流式，更低的版本回退非流式。
+
 > **文档修订 1.7（2026-11-22）**：iDoris v0.6.0 发版，只改状态说法与记录一条已商定的口径，不改任何已冻结的 wire 字段。（1）修订 1.6 已冻结，wire 1.3.0 已随 v0.6.0 生效：`CONTRACT_VERSION` 为 `1.3.0`，`/health.contract_version` 与发现文件的 `contract_version` 同值，Rust、TS 与 conformance 三处一致。§2.12 中标「预留」的部分仍未实现。（2）**勘误的读法（与 v0.5.0 时期一致，不合并重写）**：勘误一至八按 PR 追加，各带日期，Agent24 已按编号引用，故保留编号与原文；正文已回填的部分，两处一致；勘误写明「取代」正文某句的（勘误二、六），**以勘误为准**。若后续还有勘误，同此规则，编号顺延。（3）**chat 放行口径（iDoris 与 Agent24 商定，记录于此；Agent24 侧行为不是 iDoris 的契约，iDoris 只保证下面 `/health` 一侧的事实）**：`GET /health` 在任何 `phase` 下都返回 200（`status` 恒为 `"ok"`）；`phase` 只有 `starting`、`ready`、`degraded` 三个取值；`upstreams[].reason` 可以省略（没有原因时不出现，调用方不得假定它存在）。Agent24 的 chat：`starting` 时有界等待，或把 503 `idoris_starting` 透传给调用方；`ready` 与 `degraded` 放行，其中 `degraded` 只在至少一个 `upstreams[]` 元素 `state=="ready"` 时放行，路由到不可用卡的请求由 iDoris 自己回 503 并带该上游的 `reason`；所有上游都已是终局状态（`absent`、`failed`、`unavailable`、`stopped` 且不会自己恢复）时立即返回 503 并带 `reason`，不等待。**Agent24 的 launcher 就绪窗口（启动后 30 秒）只能要求 `/health` 能答，不得要求 `phase`**：启动门控最长可等一个启动超时（缺省 90 秒），`phase` 在窗口内可能仍是 `starting`。这条细化 §2.7.4 与 R12 已确认项 1，不与之冲突。
 >
 > **文档修订 1.7 补记（发版前核对，不改 wire，2026-11-24）**：把与 Agent24 商定的 chat 放行与退出口径逐条核对到实现，并补上修订 1.7 里漏写的一种情形。（1）**补记 chat 放行的中间情形（Agent24 一侧的行为，不是 iDoris 的契约）**：`degraded` 且没有任何 `upstreams[]` 元素为 `ready`、但有上游处于 `starting` 或 `restarting`（还在往就绪走，不是终局）时，Agent24 的 chat 有界等待，不立即 503；等到有上游 `ready` 即放行，等不到（超时，或这些上游都落进终局状态）再 503 并带 `reason`。完整口径：`ready`，或 `degraded` 且至少一个上游 `ready` → 放行；`degraded` 且无上游 `ready`、有上游 `starting`/`restarting` → 有界等待；所有上游都是终局状态 → 立即 503 并带 `reason`。iDoris 只保证 `/health` 一侧的事实（见修订 1.7（3））。（2）**`phase` 只反映托管上游**：「有上游处于终态就把 `phase` 压成 `degraded`」这一条只对托管上游（`extensions.idoris_managed`）成立；非托管上游（resident 卡、外部引擎）的终态不单独改变 `phase`，只通过「有没有上游 `ready`」「有没有上游尚无首次观测」参与（实现：`readiness::phase_of`，`managed && is_terminal`）。因此一张非托管卡 `unavailable` 而另一张 `ready` 时 `phase` 仍是 `ready`。（3）**已核对到实现、与勘误一致的条目**（编号为本文档头的勘误编号，原文不重复）：`/health` 任何 `phase` 都 200、`phase` 取值三个、`upstreams[].reason` 可省略（修订 1.7（3））；退出码优先级 5 > 4 > 3 > 启动失败 > 信号（勘误十二（1），`stop.rs`）；`stop_on_exit:"never"` 只在以 0 退出时保留引擎（勘误十二（2））；整个退出共用 16 秒期限，launcher 在 SIGTERM 后 17 秒 SIGKILL（勘误十二（2）、十四（2），`stop::STOP_DEADLINE = 16s`）；`bye` 之后以 1 退出算失败，以退出码为准（勘误十四（7））；启动期间收到 SIGTERM 以 0 退出（勘误十四（1））；预热 `timeout_ms` 取 1000 到 300000、缺省 120000（§2.11.2 与勘误八，`warmup.rs` 的 `MIN_TIMEOUT_MS`/`MAX_TIMEOUT_MS`）。（4）**勘误编号**：本文档头的勘误编号是一（头上不带编号）、二至十四，连续；勘误十是 IDORIS-CORE S6（Admin `upstreams` 与引擎换代回填），已随 S6 合入。
@@ -185,7 +187,7 @@ Agent24 拥有同机 host facts、core 占用与整机账，为 iDoris 划一个
   - **provider 断路器**：二进制默认关闭，`IDORIS_PROVIDER_BREAKER=1` 才启用（共享 conformance 仍约定“持续 5xx 原样透传”）。启用后，OPEN 窗口内不向该 provider 发送请求，选路改试其他候选；选择阶段若最终仍无可用候选，可能返回 503 `no_eligible_candidate`，但初始快照里全部候选都被断路器排除并不等同于必然如此——`select_with_gate_fallback` 的重试快照只对非 resident HTTP 候选保留 blocked，resident HTTP 候选会被重新纳入选路，因此仍可能选中一个初始被断路器排除的 resident HTTP 候选，随后才在代理发送前被拒，返回 503 `provider_circuit_open`。调用方不得假定选择阶段与代理阶段的断路器判定之间存在单一确定性映射，也不能把这个保证推广到 Supervisor 或订阅路径。
   - 未接线：响应侧检查（`idoris-policy::credentials::response`）与凭据 broker/`secret://` 注入授权（`idoris-policy::credentials`）目前都只是纯核心，没有 HTTP/流式调用方接入；不能据此声称响应内容或已知凭据注入已在运行时受检。
 
-- 原型请求为 `model=idoris/<role>` 加 `X-iDoris-Privacy`、`X-iDoris-Complexity: simple|complex`、`X-iDoris-Request-Id`。Intent/Capabilities/Fallback 等只按真实需求加法接入；关联 Session/Trace-Id/Request-Id 由内核生成，不信任模块。`X-iDoris-Caller` 可选且只作元数据，永不作为策略依据。近期 Agent24 接入不做流式。
+- 原型请求为 `model=idoris/<role>` 加 `X-iDoris-Privacy`、`X-iDoris-Complexity: simple|complex`、`X-iDoris-Request-Id`。Intent/Capabilities/Fallback 等只按真实需求加法接入；关联 Session/Trace-Id/Request-Id 由内核生成，不信任模块。`X-iDoris-Caller` 可选且只作元数据，永不作为策略依据。近期 Agent24 接入不做流式。〔修订 1.8 取代本句：Agent24 的日常聊天走流式，on_demand 流式见 §2.13。〕
 - 隐私只能维持或收紧。声明角色的调用不从内容重猜 task/role；显式 auto 才委托角色选择，仍不放宽 privacy。未声明角色的其他调用方可由静态规则/判定器选角色。处理顺序：隐私 → 角色/能力 → 付费预算 → 容量 → 选择/声明的降级；预算不足不被静默回落掩盖；仅显式声明 `X-iDoris-Fallback: next_in_chain` 才允许 iDoris 回落到免费候选，并在响应中说明降级。此授权不允许 Agent24 改走另一 provider；I0 router 的实现差距见 §4。
 - `X-iDoris-Served-Locality: loopback|lan|remote` 表示**推理实际位置**。仅选定后端后有此头，后端错误也带；选择前拒绝可缺失。idoris-local 只接受 loopback，缺失/lan/remote 都按错误，结果不返调用者。完整 any provider 的 lan 及缺头均保守计 remote。网关地址在 loopback 不证明推理在本机，亦不证明字节没有出网。
 - 所有响应带 `X-iDoris-Record-Id`；缓存还带 `X-iDoris-Cached: true`、`X-iDoris-Origin-Record-Id` 供去重。`/health` 返回 service/version/contract_version/instance_id；开启开发免 key 时启动日志及 health 的 `dev_no_key_enabled` 会明示；活着不代表 backend/model ready。身份自报不是对抗恶意本机端点的认证。〔修订 1.6，已冻结：`/health` 在上述字段之外新增 `phase`、`ready`、`started_at_ms`、`registered`、`upstreams`（§2.11.1）。`status` 仍恒为 `"ok"`，含义仍是「进程活着并在服务」，**不是**「模型可用」；「模型可用」看 `ready`（等于 `phase=="ready"`）。`/health` 仍免鉴权，`instance_id` 仍是公开标识，`instance_nonce` 永远不出现在 `/health` 或任何响应里。〕
@@ -914,6 +916,18 @@ Agent24 经 agent24d 的 `/api/v1/idoris/*` 访问 Admin（R12-Q3）。Settings 
 | `setup upstream` 最小版（§2.7.8） | wire 1.3.0 之外的 CLI 承诺，v0.6.0 |
 | `setup <engine_kind>`（§2.12.1） | 预留 |
 | 免重启的热登记、跨引擎的内存账本（§2.12.2） | 预留 |
+
+### 2.13 wire 契约 1.4.0：on_demand 流式（修订 1.8）
+
+1.4.0 相对 1.3.0 只新增下面的能力，已有字段与行为不变。
+
+1. **接受 `stream=true`**：`POST /v1/chat/completions` 路由到 on_demand（Supervisor）模型时接受 `stream=true`（此前一律 400 `unsupported_stream`）。上游的 SSE 逐块原样转发，iDoris 不解析、不改写 `delta.content` 与 `delta.reasoning`，流以上游的 `data: [DONE]` 结束。`stream` 不是布尔值时仍是 400。
+2. **响应头与失败**：`X-iDoris-Served-Locality` 与 `X-iDoris-Record-Id` 在第一帧之前随响应头发出。准入、参数校验、预算、加载以及上游在响应头之前的失败，照常返回非 200 的 JSON 错误，不开流；只有这类失败才会走云端兜底。流式响应不带 `X-iDoris-Cost-Minor`。
+3. **生成期间保持占用**：从开流到流结束，或调用方断开，模型都算在用：不会被驱逐，延后的卸载也要等流结束才执行；空闲从流结束起算。调用方断开时，iDoris 取消上游请求并释放占用。响应头之前的等待受 chat 调用超时限制（缺省 120 秒）；开流之后不限总时长，只限相邻两块之间的间隔（缺省 30 秒）。调用方保持连接却不再读取时，由数据端口监听器的写超时（缺省 30 秒）断开连接，随后同样取消上游、释放占用。
+4. **参数**：`disable_thinking` 与 `chat_template_kwargs.enable_thinking` 在流式下原样透传，与非流式相同。新增放行 `stream_options`，只允许 `{"include_usage": <bool>}`，并且只能与 `stream=true` 同时出现，其他形状一律 400 `unsupported_parameter`。`include_usage=true` 时，上游的 usage 帧原样转发。
+5. **暂不支持的组合**：`stream=true` 与 `tools`、`tool_choice`、`parallel_tool_calls` 中任意一个同时出现，返回 400 `unsupported_stream`，上游零请求。付费候选不支持流式，返回 503 `paid_proxy_unavailable`，与 resident 路径相同。只有 oMLX 引擎实现流式；其他 Supervisor 引擎返回 400。
+6. **开流后上游中途失败**：读块出错、块间超时，或上游结束时还没有发出 `data: [DONE]`，iDoris 先补发一个空行，再补发一帧 `data: {"error":{"type":"upstream_stream_aborted","message":"..."}}`，然后结束流（先补空行，是为了上游断在半个事件中间时，这一帧仍能单独解析），不发 `[DONE]`。`message` 是固定的简短原因，不回显上游内容。调用方应把「没有收到 `[DONE]`」或「收到 error 帧」都当作失败处理。
+7. **审计**：流结束时写 `completed` 事件，只有见到 `[DONE]` 才记成功。已知限制：流式调用的用量记录不含 token 数（tokens_in/out 为空，费用记 0）；付费候选不支持流式，所以不会少计费，但用量统计会缺这部分。
 
 ## 3. 拟议 v0.3.1 local_only 数据面切片（待联合验收）
 

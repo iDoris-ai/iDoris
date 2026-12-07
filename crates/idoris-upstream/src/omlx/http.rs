@@ -63,7 +63,7 @@ fn auth_header(builder: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwe
 /// Classify a transport-level failure (the request never got a response at
 /// all) without ever formatting `err` itself — only `err.is_timeout()`/
 /// `is_connect()` are safe, structural facts about it.
-fn transport_error(method: &str, path: &str, err: &reqwest::Error) -> BackendError {
+pub(super) fn transport_error(method: &str, path: &str, err: &reqwest::Error) -> BackendError {
     let kind = if err.is_timeout() {
         "timed out"
     } else if err.is_connect() {
@@ -128,6 +128,34 @@ pub(super) async fn post_load(
         authorization,
     )
     .await
+}
+
+/// `POST path` with a JSON body, returning once the response headers are in.
+/// The caller reads or discards the body. `call_timeout` covers the wait for
+/// those headers, not a later body read — a streamed completion uses this so
+/// the body can outlive the header deadline.
+pub(super) async fn post_for_response(
+    client: &reqwest::Client,
+    base_url: &str,
+    path: &str,
+    api_key: Option<&str>,
+    call_timeout: Duration,
+    body: &serde_json::Value,
+    authorization: Option<&Authorization>,
+) -> Result<reqwest::Response, BackendError> {
+    let url = format!("{base_url}{path}");
+    let req = auth_header(client.post(&url), api_key).json(body);
+    match tokio::time::timeout(
+        call_timeout,
+        execute_checked("POST", path, req, authorization),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_elapsed) => Err(upstream_error(format!(
+            "oMLX POST {path} timed out after {call_timeout:?}"
+        ))),
+    }
 }
 
 /// `POST path` with a JSON body, parsed as JSON — used for `/v1/chat/
@@ -226,6 +254,23 @@ fn check_status(
 /// a server that sends headers promptly and then drips the body forever
 /// would make a send()-only timeout useless, since the still-unbounded
 /// `resp.json()` read happens after it.
+async fn execute_checked(
+    method: &'static str,
+    path: &str,
+    req: reqwest::RequestBuilder,
+    authorization: Option<&Authorization>,
+) -> Result<reqwest::Response, BackendError> {
+    let (client, request) = req.build_split();
+    let request = request.map_err(|_| unbuilt(method, path))?;
+    check_before_send(authorization, &request)
+        .map_err(|refusal| upstream_error(refusal.to_string()))?;
+    let resp = super::key::send_authorized(authorization, client.execute(request))
+        .await
+        .map_err(|err| transport_error(method, path, &err))?;
+    check_status(method, path, &resp)?;
+    Ok(resp)
+}
+
 async fn send_and_parse(
     method: &'static str,
     path: &str,
@@ -234,14 +279,7 @@ async fn send_and_parse(
     authorization: Option<&Authorization>,
 ) -> Result<serde_json::Value, BackendError> {
     let attempt = async {
-        let (client, request) = req.build_split();
-        let request = request.map_err(|_| unbuilt(method, path))?;
-        check_before_send(authorization, &request)
-            .map_err(|refusal| upstream_error(refusal.to_string()))?;
-        let resp = super::key::send_authorized(authorization, client.execute(request))
-            .await
-            .map_err(|err| transport_error(method, path, &err))?;
-        check_status(method, path, &resp)?;
+        let resp = execute_checked(method, path, req, authorization).await?;
         // A malformed/non-JSON body is reported with only the field name
         // and the fact "not valid JSON" — never the body itself, which may
         // contain content we should not echo.

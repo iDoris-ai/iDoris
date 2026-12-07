@@ -1,7 +1,14 @@
 //! Guard the OpenAI-compatible direct SSE path against a clean HTTP EOF
 //! without a complete `data: [DONE]` event. Bytes remain unchanged.
+//!
+//! [`terminate_with_abort_frame`] is the on_demand/Supervisor (wire 1.4.0)
+//! variant of the same terminal detection: instead of surfacing an error to
+//! the HTTP layer, it appends one fixed `upstream_stream_aborted` SSE frame
+//! (never echoing upstream content) and ends the stream normally.
 
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Bytes;
 use futures_util::{Stream, StreamExt, stream};
@@ -58,13 +65,72 @@ where
     )
 }
 
+/// The fixed frame appended when an upstream SSE stream ends (error or EOF)
+/// without a complete `data: [DONE]` event. The message is a constant short
+/// reason; upstream error content is never echoed (wire contract 1.4.0).
+/// It starts with a blank line so that, if the upstream was cut off in the
+/// middle of an event, the partial line is terminated and this frame still
+/// parses as its own event.
+pub(crate) const UPSTREAM_STREAM_ABORTED_FRAME: &[u8] = b"\n\ndata: {\"error\":{\"type\":\"upstream_stream_aborted\",\"message\":\"upstream stream ended without its terminal event\"}}\n\n";
+
+/// Pass `inner`'s bytes through unchanged while watching for a complete
+/// `data: [DONE]` event. If the stream ends — one `Err`, or a clean EOF —
+/// without one, append exactly one [`UPSTREAM_STREAM_ABORTED_FRAME`] and end;
+/// after a seen `[DONE]`, end normally with nothing appended. `done_seen` is
+/// set as soon as a complete `data: [DONE]` event has been observed, so the
+/// caller can tell a well-terminated stream from an aborted one (used for the
+/// `completed` event's success/failure status).
+pub(crate) fn terminate_with_abort_frame<E>(
+    inner: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    done_seen: Arc<AtomicBool>,
+) -> impl Stream<Item = Bytes> + Send {
+    stream::unfold(
+        (
+            Box::pin(inner),
+            TerminalEvent::data_done(),
+            done_seen,
+            false,
+        ),
+        |(mut inner, mut marker, done_seen, finished)| async move {
+            if finished {
+                return None;
+            }
+            match inner.next().await {
+                Some(Ok(bytes)) => {
+                    marker.feed(&bytes);
+                    if marker.is_done() {
+                        done_seen.store(true, Ordering::Release);
+                    }
+                    Some((bytes, (inner, marker, done_seen, false)))
+                }
+                Some(Err(_)) if marker.is_done() => {
+                    done_seen.store(true, Ordering::Release);
+                    None
+                }
+                Some(Err(_)) => Some((
+                    Bytes::from_static(UPSTREAM_STREAM_ABORTED_FRAME),
+                    (inner, marker, done_seen, true),
+                )),
+                None if marker.is_done() => {
+                    done_seen.store(true, Ordering::Release);
+                    None
+                }
+                None => Some((
+                    Bytes::from_static(UPSTREAM_STREAM_ABORTED_FRAME),
+                    (inner, marker, done_seen, true),
+                )),
+            }
+        },
+    )
+}
+
 #[derive(Clone, Copy)]
 enum TerminalField {
     DataDone,
     Event(&'static [u8]),
 }
 
-struct TerminalEvent {
+pub(crate) struct TerminalEvent {
     // Only a short marker can match; cap retained line bytes even when an
     // upstream sends arbitrarily large data lines. No response buffering.
     line: Vec<u8>,
@@ -76,6 +142,16 @@ struct TerminalEvent {
 }
 
 impl TerminalEvent {
+    pub(crate) fn data_done() -> Self {
+        Self::new(TerminalField::DataDone)
+    }
+
+    /// Whether a complete terminal event (`data: [DONE]` / `event: <target>`)
+    /// has been observed so far.
+    pub(crate) fn is_done(&self) -> bool {
+        self.done
+    }
+
     fn new(terminal: TerminalField) -> Self {
         Self {
             line: Vec::new(),
@@ -262,5 +338,109 @@ mod tests {
             result.last(),
             Some(Err(err)) if err.kind() == io::ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[tokio::test]
+    async fn abort_frame_passes_a_terminated_stream_through_unchanged() {
+        let body = b"data: {\"delta\":{}}\n\ndata: [DONE]\n\n";
+        for split in 0..=body.len() {
+            let chunks = [
+                Bytes::copy_from_slice(&body[..split]),
+                Bytes::copy_from_slice(&body[split..]),
+            ];
+            let done_seen = Arc::new(AtomicBool::new(false));
+            let result: Vec<_> = terminate_with_abort_frame(
+                stream::iter(chunks.into_iter().map(Ok::<_, reqwest::Error>)),
+                done_seen.clone(),
+            )
+            .collect()
+            .await;
+            assert_eq!(result.concat(), body.as_slice());
+            assert!(done_seen.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_frame_is_appended_once_on_clean_eof_without_done() {
+        let body = b"data: {\"delta\":{}}\n\n";
+        let done_seen = Arc::new(AtomicBool::new(false));
+        let result: Vec<_> = terminate_with_abort_frame(
+            stream::iter([Ok::<_, reqwest::Error>(Bytes::copy_from_slice(body))]),
+            done_seen.clone(),
+        )
+        .collect()
+        .await;
+        let mut expected = body.to_vec();
+        expected.extend_from_slice(UPSTREAM_STREAM_ABORTED_FRAME);
+        assert_eq!(result.concat(), expected.as_slice());
+        assert!(!done_seen.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn abort_frame_is_appended_once_on_upstream_error_and_not_echoed() {
+        let done_seen = Arc::new(AtomicBool::new(false));
+        let result: Vec<_> = terminate_with_abort_frame(
+            stream::iter([
+                Ok::<_, io::Error>(Bytes::copy_from_slice(b"data: partial\n\n")),
+                Err(io::Error::other("upstream boom")),
+            ]),
+            done_seen.clone(),
+        )
+        .collect()
+        .await;
+        let mut expected = b"data: partial\n\n".to_vec();
+        expected.extend_from_slice(UPSTREAM_STREAM_ABORTED_FRAME);
+        assert_eq!(result.concat(), expected.as_slice());
+        assert!(!done_seen.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn abort_frame_is_not_appended_after_a_seen_done() {
+        // EOF right after [DONE]: normal end, nothing appended.
+        let done_seen = Arc::new(AtomicBool::new(false));
+        let result: Vec<_> = terminate_with_abort_frame(
+            stream::iter([Ok::<_, reqwest::Error>(Bytes::copy_from_slice(
+                b"data: [DONE]\n\n",
+            ))]),
+            done_seen.clone(),
+        )
+        .collect()
+        .await;
+        assert_eq!(result.concat(), b"data: [DONE]\n\n".as_slice());
+        assert!(done_seen.load(Ordering::Acquire));
+
+        // An Err after [DONE] is also a normal end: no abort frame.
+        let done_seen = Arc::new(AtomicBool::new(false));
+        let result: Vec<_> = terminate_with_abort_frame(
+            stream::iter([
+                Ok::<_, io::Error>(Bytes::copy_from_slice(b"data: [DONE]\n\n")),
+                Err(io::Error::other("upstream boom")),
+            ]),
+            done_seen.clone(),
+        )
+        .collect()
+        .await;
+        assert_eq!(result.concat(), b"data: [DONE]\n\n".as_slice());
+        assert!(done_seen.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn abort_frame_detects_done_across_arbitrary_chunk_splits() {
+        let body = b": ping\n\ndata: {\"a\":1}\n\ndata: [DONE]\n\ndata: trailing\n\n";
+        for split in 0..=body.len() {
+            let done_seen = Arc::new(AtomicBool::new(false));
+            let result: Vec<_> = terminate_with_abort_frame(
+                stream::iter([
+                    Ok::<_, reqwest::Error>(Bytes::copy_from_slice(&body[..split])),
+                    Ok(Bytes::copy_from_slice(&body[split..])),
+                ]),
+                done_seen.clone(),
+            )
+            .collect()
+            .await;
+            // Bytes pass through unchanged even past [DONE]; no abort frame.
+            assert_eq!(result.concat(), body.as_slice());
+            assert!(done_seen.load(Ordering::Acquire));
+        }
     }
 }

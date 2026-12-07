@@ -1155,6 +1155,8 @@ name = "idoris-backend"
 version = "0.6.1"
 dependencies = [
  "async-trait",
+ "bytes",
+ "futures-core",
  "idoris-contracts",
  "serde",
  "serde_json",
@@ -1270,6 +1272,7 @@ name = "idoris-upstream"
 version = "0.6.1"
 dependencies = [
  "async-trait",
+ "bytes",
  "futures-core",
  "genai",
  "idoris-backend",

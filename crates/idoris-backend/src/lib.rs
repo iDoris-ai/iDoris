@@ -37,8 +37,8 @@ pub use global_capacity::{GlobalCapacityLedger, GlobalCapacitySnapshot};
 pub use mock::MockAdapter;
 pub use supervisor::{Supervisor, SupervisorConfig, SupervisorHandle};
 pub use types::{
-    BackendStatus, ChatMessage, ChatRequest, ChatResponse, ModelInfo, NativeCompletionRequest,
-    Pressure,
+    BackendStatus, ChatMessage, ChatRequest, ChatResponse, ChatStream, ChatStreamChunk, ModelInfo,
+    NativeCompletionRequest, Pressure,
 };
 
 #[cfg(test)]

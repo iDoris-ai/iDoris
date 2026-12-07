@@ -29,6 +29,16 @@ pub(crate) fn validate(object: &Map<String, Value>) -> Result<(), String> {
                 .as_object()
                 .is_some_and(|kwargs| kwargs.get("enable_thinking").is_none_or(Value::is_boolean)),
             "disable_thinking" => value.is_boolean(),
+            // wire 1.4.0: `stream_options` is only meaningful for stream=true and
+            // only `include_usage` (bool) is defined; anything else is a 400.
+            "stream_options" => {
+                let streaming = object.get("stream").and_then(Value::as_bool) == Some(true);
+                streaming
+                    && value.as_object().is_some_and(|options| {
+                        options.keys().all(|key| key == "include_usage")
+                            && options.get("include_usage").is_none_or(Value::is_boolean)
+                    })
+            }
             _ => {
                 return Err(format!(
                     "Supervisor does not support {field}; remove it or use a backend that supports it"

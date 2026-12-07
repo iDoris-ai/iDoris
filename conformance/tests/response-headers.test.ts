@@ -38,9 +38,9 @@ describe("GET /health 服务身份", () => {
     expect(body.status).toBe("ok");
     expect(body.service).toBe("idoris");
     expect(typeof body.version).toBe("string");
-    // contract_version 是规范文档标注的值（当前 v1.3.0），不是随便一个字符串。下面「GET /health 新字段」的
+    // contract_version 是规范文档标注的值（当前 v1.4.0），不是随便一个字符串。下面「GET /health 新字段」的
     // 字段在 IDORIS-CORE 开发期间（切片 S1 起）出现在 Rust 实现里，版本号自 v0.6.0 起是 1.3.0（规范 §2.11）。
-    expect(body.contract_version).toBe("1.3.0");
+    expect(body.contract_version).toBe("1.4.0");
     expect(typeof body.instance_id).toBe("string");
     expect((body.instance_id as string).length).toBeGreaterThan(0);
     expect(body.components).toBeGreaterThanOrEqual(1);

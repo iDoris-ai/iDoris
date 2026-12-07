@@ -30,6 +30,8 @@ async-trait = { workspace = true }
 # the remote `genai`-backed client does) arrive in a later PR alongside
 # whatever runtime (`genai` already pulls in `futures`) they need.
 futures-core = "0.3"
+# `ChatStream` chunks (on_demand streaming, wire 1.4.0).
+bytes = "1"
 # `tokio::time::timeout` wraps every oMLX HTTP call — production code, so
 # a normal (not dev-only) dependency; `test-util` is added below instead.
 tokio = { workspace = true, features = ["process"] }
