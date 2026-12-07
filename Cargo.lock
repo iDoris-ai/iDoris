@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "idoris-backend"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "idoris-contracts"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "jsonschema",
  "serde",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "idoris-policy"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "idoris-contracts",
  "proptest",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "idoris-recommender"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "idoris-contracts",
  "idoris-policy",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "idoris-router"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "idoris-tenancy"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "idoris-upstream"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "bytes",
