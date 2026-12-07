@@ -53,6 +53,17 @@ pub fn response(raw: Value) -> Result<ChatResponse, BackendError> {
         {
             String::new()
         }
+        // A completion the engine finished without any visible text — for example `max_tokens: 1` spent on a
+        // special or thinking token, so oMLX answers `finish_reason: "length"` and a message with only `role` —
+        // is a valid, empty completion, not an upstream fault.
+        None | Some(Value::Null)
+            if raw
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| !reason.is_empty()) =>
+        {
+            String::new()
+        }
         _ => return Err(invalid()),
     };
     Ok(ChatResponse {
@@ -60,4 +71,50 @@ pub fn response(raw: Value) -> Result<ChatResponse, BackendError> {
         content,
         native: Some(raw),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use serde_json::json;
+
+    use super::response;
+
+    #[test]
+    fn a_finished_completion_without_content_is_an_empty_success() {
+        for reason in ["length", "stop"] {
+            let raw = json!({
+                "model": "Qwen3-0.6B-4bit",
+                "choices": [{"index": 0, "message": {"role": "assistant"}, "finish_reason": reason}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1}
+            });
+            let parsed = response(raw.clone()).expect("a finished, empty completion is valid");
+            assert_eq!(parsed.content, "");
+            assert_eq!(parsed.native, Some(raw));
+        }
+        let null_content = json!({
+            "model": "m",
+            "choices": [{"message": {"role": "assistant", "content": null}, "finish_reason": "length"}]
+        });
+        assert_eq!(response(null_content).unwrap().content, "");
+    }
+
+    #[test]
+    fn a_message_without_content_or_finish_reason_is_still_an_upstream_error() {
+        for raw in [
+            json!({"model": "m", "choices": [{"message": {"role": "assistant"}}]}),
+            json!({"model": "m", "choices": [{"message": {"role": "assistant"}, "finish_reason": ""}]}),
+            json!({"model": "m", "choices": [{"message": {"role": "assistant"}, "finish_reason": null}]}),
+            json!({"model": "m", "choices": [{"message": {"content": 7}, "finish_reason": "stop"}]}),
+        ] {
+            let error = response(raw).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("missing text or tool completion"),
+                "{error}"
+            );
+        }
+    }
 }

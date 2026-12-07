@@ -2162,8 +2162,7 @@ mod tests {
 
     async fn collect_stream(stream: &mut ChatStream) -> Vec<Result<bytes::Bytes, BackendError>> {
         let mut chunks = Vec::new();
-        while let Some(chunk) =
-            std::future::poll_fn(|cx| stream.body.as_mut().poll_next(cx)).await
+        while let Some(chunk) = std::future::poll_fn(|cx| stream.body.as_mut().poll_next(cx)).await
         {
             chunks.push(chunk);
         }
@@ -2176,9 +2175,7 @@ mod tests {
         let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
             .expect(1)
             .mount(&server)
             .await;

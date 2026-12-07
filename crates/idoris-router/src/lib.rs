@@ -173,7 +173,7 @@ use uuid::Uuid;
 
 use dispatch::{
     DispatchError, DispatchFailure, LocalExecutionContext, ObservedDispatchError, Selected,
-    dispatch_local_preselected_observed, reason_header_value,
+    dispatch_local_preselected_observed, dispatch_local_stream_observed, reason_header_value,
 };
 use profile::{ParsedProfile, ProfileError, parse_profile};
 
@@ -3306,7 +3306,34 @@ async fn chat_completions(
         .and_then(|selected| state.runtimes.get(&selected.card.provider.id));
     let budget_ledger = state.budget_ledger.as_deref();
     let native = supervisor_parameters::payload(object);
+    let stream_requested = object
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let dispatch_result = if let Some(selected) = selected_for_dispatch.as_ref() {
+        // wire 1.4.0: on_demand/Supervisor stream=true opens an upstream SSE
+        // stream instead of the buffered chat call.
+        if stream_requested {
+            return chat_via_supervisor_stream(
+                &state,
+                selected,
+                &headers,
+                &parsed,
+                &native,
+                &prompt,
+                model,
+                affinity_key,
+                messages,
+                budget_key_id.as_deref(),
+                cloud_scope.as_ref(),
+                budget_event_context.as_ref(),
+                dispatched_event_context.as_ref(),
+                completed_event_context.as_ref(),
+                budget_settled_event_context.as_ref(),
+                &lifecycle,
+            )
+            .await;
+        }
         match dispatch_local_preselected_observed(
             selected,
             LocalExecutionContext::new(
@@ -3667,6 +3694,233 @@ fn completion_observed_body(
 #[cfg(test)]
 fn terminated_proxy_body(upstream: Body) -> Body {
     Body::from_stream(sse::ensure_terminated(upstream.into_data_stream()))
+}
+
+/// The on_demand/Supervisor streaming half of `POST /v1/chat/completions`
+/// (wire contract 1.4.0, `stream=true`): same selection, admission, budget
+/// reservation, load and events as the buffered path (see
+/// [`dispatch_local_stream_observed`]), then the upstream SSE body is
+/// forwarded byte-for-byte. Paid candidates are refused up front with 503
+/// `paid_proxy_unavailable` (no trustworthy terminal usage evidence on a
+/// stream — same stance as the resident path), before any reservation.
+#[allow(clippy::too_many_arguments)]
+async fn chat_via_supervisor_stream(
+    state: &AppState,
+    selected: &Selected,
+    headers: &HeaderMap,
+    parsed: &ParsedProfile,
+    native: &idoris_backend::NativeCompletionRequest,
+    prompt: &str,
+    model: Option<&str>,
+    affinity_key: Option<&str>,
+    messages: Vec<ChatMessage>,
+    budget_key_id: Option<&str>,
+    cloud_scope: Option<&cloud_tier::FallbackScope<'_>>,
+    budget_event_context: Option<&BudgetReservedEventContext>,
+    dispatched_event_context: Option<&DispatchedEventContext>,
+    completed_event_context: Option<&CompletedEventContext>,
+    budget_settled_event_context: Option<&BudgetSettledEventContext>,
+    lifecycle: &connection::RequestLifecycle,
+) -> Response {
+    if budget::is_paid(Some(selected.estimated_cost_minor)) {
+        let mut response = error_envelope(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "paid_proxy_unavailable",
+            "付费流式（on_demand/Supervisor）尚不支持可信 usage 结算，请使用非流式请求或支持结算的后端",
+        );
+        if let Ok(v) = HeaderValue::from_str(locality_str(selected.served_locality)) {
+            response.headers_mut().insert(HEADER_SERVED_LOCALITY, v);
+        }
+        return response;
+    }
+    let supervisor = state.runtimes.get(&selected.card.provider.id);
+    let mut execution = LocalExecutionContext::new(
+        supervisor,
+        state.budget_ledger.as_deref(),
+        budget_event_context,
+        dispatched_event_context,
+        completed_event_context,
+        budget_settled_event_context,
+    )
+    .with_native(native)
+    .with_headroom_breach_confirmed(headroom_breach_confirmed(headers))
+    .with_budget_key_id(budget_key_id)
+    .with_provider_admission(state.proxy.as_ref());
+    if let Some(ledger) = state.budget_ledger.as_ref() {
+        execution = execution.with_budget_ledger_arc(ledger);
+    }
+    match dispatch_local_stream_observed(
+        selected,
+        execution,
+        parsed,
+        dispatch::DispatchInput::with_model(model, prompt).with_affinity(affinity_key),
+        messages,
+        lifecycle.cancellation_token(),
+    )
+    .await
+    {
+        Err(ObservedDispatchError::Dispatch(DispatchError::Rejection(rejection))) => {
+            rejection_response(rejection)
+        }
+        Err(ObservedDispatchError::Dispatch(DispatchError::Internal(message))) => {
+            error_envelope(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
+        }
+        Err(ObservedDispatchError::EventLogUnavailable) => event_log_unavailable_response(),
+        Ok(dispatch::StreamDispatch::Failed(outcome)) => match &outcome.result {
+            Err(failure) => {
+                let original = dispatch_failure_response(failure, &outcome);
+                match failure {
+                    DispatchFailure::Backend(error) => {
+                        cloud_tier::fallback(
+                            cloud_scope,
+                            cloud_tier::LocalFailure::Backend(error),
+                            original,
+                        )
+                        .await
+                    }
+                    // A local budget decision (402) is a commercial constraint, never a reason to go to the cloud.
+                    DispatchFailure::Budget(_) => original,
+                }
+            }
+            Ok(_) => error_envelope(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "stream dispatch returned a buffered outcome",
+            ),
+        },
+        Ok(dispatch::StreamDispatch::Stream(stream)) => {
+            let done_seen = Arc::new(AtomicBool::new(false));
+            // Bytes pass through unchanged; an upstream that ends (Err or
+            // EOF) without a complete `data: [DONE]` gets exactly one fixed
+            // abort frame appended (wire contract 1.4.0).
+            let guarded = sse::terminate_with_abort_frame(stream.stream.body, done_seen.clone());
+            let lifecycle_state = SupervisedStreamLifecycle {
+                child_cancel: stream.child_cancel,
+                reservation: Some(stream.reservation),
+                completed: stream.completed_event,
+                provider_id: stream.provider_id,
+                served_locality: stream.served_locality,
+                done_seen,
+                armed: true,
+            };
+            let body = supervised_stream_body(guarded, lifecycle_state);
+            let mut response = Response::builder()
+                .status(StatusCode::OK)
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            let content_type = stream
+                .stream
+                .content_type
+                .as_deref()
+                .unwrap_or("text/event-stream");
+            if let Ok(v) = HeaderValue::from_str(content_type) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::CONTENT_TYPE, v);
+            }
+            apply_selected_headers(&mut response, stream.served_locality, &stream.decision);
+            // Free local inference: known-zero cost, no token counts (usage is
+            // not parsed from the stream). X-iDoris-Cost-Minor stays unset.
+            response
+                .extensions_mut()
+                .insert(usage::UsageFact::inference(Some(0)));
+            response
+        }
+    }
+}
+
+/// Per-stream lifecycle state carried inside a supervised SSE response body.
+/// On normal end the reservation settles at 0 and the `completed` event is
+/// written (success only when a complete `data: [DONE]` was seen); on a
+/// client drop mid-stream the child token cancels the upstream, the
+/// reservation is released, and the `completed` event (failure) is spawned.
+struct SupervisedStreamLifecycle {
+    child_cancel: tokio_util::sync::CancellationToken,
+    reservation: Option<dispatch::OwnedReservation>,
+    completed: Option<CompletedEventContext>,
+    provider_id: String,
+    served_locality: idoris_contracts::provider::Locality,
+    done_seen: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl SupervisedStreamLifecycle {
+    fn status(&self) -> &'static str {
+        if self.done_seen.load(Ordering::Acquire) {
+            "success"
+        } else {
+            "failure"
+        }
+    }
+
+    /// Normal end of the body stream (upstream EOF or the appended abort
+    /// frame): settle the reservation at 0, write the `completed` event, and
+    /// disarm Drop.
+    async fn finish(&mut self) {
+        self.armed = false;
+        if let Some(reservation) = self.reservation.take() {
+            reservation.settle_zero();
+        }
+        if let Some(context) = self.completed.take() {
+            let _ = append_completed_fields(
+                &context,
+                &self.provider_id,
+                self.served_locality,
+                self.status(),
+                None,
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for SupervisedStreamLifecycle {
+    fn drop(&mut self) {
+        // No-op after a normal end; aborts the upstream on a client drop.
+        self.child_cancel.cancel();
+        if !self.armed {
+            return;
+        }
+        // Dropping the reservation releases it (same semantics as the
+        // dispatch-lifetime guard). The event write is async, so spawn it.
+        let _ = self.reservation.take();
+        if let Some(context) = self.completed.take() {
+            let provider_id = self.provider_id.clone();
+            let served_locality = self.served_locality;
+            let status = self.status();
+            tokio::spawn(async move {
+                let _ =
+                    append_completed_fields(&context, &provider_id, served_locality, status, None)
+                        .await;
+            });
+        }
+    }
+}
+
+/// Wrap the guarded upstream SSE stream with the lifecycle state: bytes flow
+/// through; when the stream ends, the lifecycle is finished; if the client
+/// drops the body first, the lifecycle's Drop runs instead.
+fn supervised_stream_body(
+    guarded: impl futures_util::Stream<Item = Bytes> + Send + 'static,
+    lifecycle: SupervisedStreamLifecycle,
+) -> Body {
+    use futures_util::StreamExt;
+
+    let observed = futures_util::stream::unfold(
+        (Box::pin(guarded), Some(lifecycle)),
+        |(mut inner, mut lifecycle)| async move {
+            match inner.next().await {
+                Some(bytes) => Some((Ok::<Bytes, std::io::Error>(bytes), (inner, lifecycle))),
+                None => {
+                    if let Some(mut state) = lifecycle.take() {
+                        state.finish().await;
+                    }
+                    None
+                }
+            }
+        },
+    );
+    Body::from_stream(observed)
 }
 
 /// The non-streaming half of [`chat_via_proxy`] (this PR's predecessor —
@@ -4549,9 +4803,9 @@ mod tests {
             assert_eq!(json["status"], "ok", "{phase}");
             assert_eq!(json["service"], "idoris");
             assert_eq!(json["contract_version"], idoris_contracts::CONTRACT_VERSION);
-            // 故意写死字面量（同 TS 的 health-identity 测试）：v0.6.0 起版本号是 1.3.0；
+            // 故意写死字面量（同 TS 的 health-identity 测试）：当前版本号是 1.4.0；
             // 谁改了常量，这里会失败。
-            assert_eq!(json["contract_version"], "1.3.0");
+            assert_eq!(json["contract_version"], "1.4.0");
             assert!(json["version"].is_string());
             assert!(json["instance_id"].is_string());
             assert_eq!(json["components"], 0);

@@ -320,8 +320,10 @@ async fn bundled_config_starts_from_an_unrelated_working_directory() {
 
     // The bundled lifecycle card must retain OpenAI admission checks even
     // when its backend is unavailable and cwd contains unrelated config.
+    // `stream: true` itself is accepted since wire 1.4.0; it is still refused with tools.
     for (field, value, reason) in [
-        ("stream", serde_json::json!(true), "unsupported_stream"),
+        ("stream", serde_json::json!("true"), "unsupported_stream"),
+        ("tool_choice", serde_json::json!("auto"), "unsupported_stream"),
         (
             "temperature",
             serde_json::json!(0.2),
@@ -338,6 +340,9 @@ async fn bundled_config_starts_from_an_unrelated_working_directory() {
             "messages": [{"role":"user","content":"hi"}]
         });
         body[field] = value;
+        if field == "tool_choice" {
+            body["stream"] = serde_json::json!(true);
+        }
         let response = client
             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .bearer_auth(PORTABLE_TEST_KEY)

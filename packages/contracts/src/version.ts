@@ -31,7 +31,13 @@
  * - 加法新增字段/端点/枚举值 → 升 minor；
  * - 破坏性变更（删字段、改语义、收紧枚举）→ 升 major，并需双方协商同意。
  *
+ * - v1.4.0：加法新增 —— on_demand/Supervisor（非 resident）候选的
+ *   `POST /v1/chat/completions` 在 `stream=true` 时打开 SSE 流，上游原始字节逐块转发，
+ *   以上游的 `data: [DONE]` 结束（上游中止时改发一帧
+ *   `data: {"error":{"type":"upstream_stream_aborted",...}}` 后结束）；此时可带
+ *   `stream_options`，但只允许 `{"include_usage": bool}`。1.3.x 的字段和行为不变。
+ *
  * `pnpm check:contract-drift` 会把本常量、Rust 常量与 conformance 的 health
  * 期望机械比对；任何一侧单独修改都会失败（B1 task39 / FU-21 的常量漂移部分）。
  */
-export const CONTRACT_VERSION = "1.3.0";
+export const CONTRACT_VERSION = "1.4.0";

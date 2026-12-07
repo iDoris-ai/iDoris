@@ -8,6 +8,7 @@
 //! dependency on purpose, so it's testable without spinning up the app).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use idoris_backend::{
     BackendError, BackendStatus, ChatMessage, ChatRequest, ChatResponse, SupervisorHandle,
@@ -291,7 +292,7 @@ impl From<DispatchError> for ObservedDispatchError {
 
 /// What [`select`] returns: everything a caller needs to route between the
 /// two request-execution paths (R2-G) *before* committing to either one.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Selected {
     pub decision: Decision,
     pub served_locality: Locality,
@@ -609,7 +610,7 @@ impl<'a> ReservationGuard<'a> {
     }
 
     /// Takes the id for settling — after this, `Drop` is a no-op.
-    fn take(&mut self) -> Option<ReservationId> {
+    pub(crate) fn take(&mut self) -> Option<ReservationId> {
         self.id.take()
     }
 
@@ -668,11 +669,86 @@ impl Drop for ReservationGuard<'_> {
 /// can stop early. Cancelling an already-completed call's token is a
 /// harmless no-op, so this needs no "disarm" — unlike [`ReservationGuard`],
 /// there's no outcome where cancelling *after* a normal finish is wrong.
-struct CancelOnDrop(CancellationToken);
+///
+/// The streamed path ([`dispatch_local_stream_observed`]) is the one
+/// exception: the handler returns while the upstream stream is still live,
+/// so it calls [`Self::disarm`] and hands the backend a child token that the
+/// response body cancels on drop instead.
+struct CancelOnDrop {
+    token: CancellationToken,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(token: CancellationToken) -> Self {
+        Self { token, armed: true }
+    }
+
+    /// Stops the Drop impl from cancelling `token` (the streamed path hands a
+    /// child token to the backend and cancels that one on body drop instead).
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.cancel();
+        if self.armed {
+            self.token.cancel();
+        }
+    }
+}
+
+/// A budget reservation that moved out of the dispatch future into the
+/// response body (wire contract 1.4.0, on_demand `stream=true`): the ledger
+/// is shared through `AppState` as an `Arc`, so the guard can own it. A free
+/// candidate may still hold a 0-amount reservation row (the ledger's
+/// SpendGate gates even zero cost), so the stream settles it at 0 when the
+/// body ends normally and releases it when the body is dropped mid-stream —
+/// the same release/settle semantics as [`ReservationGuard`].
+pub(crate) struct OwnedReservation {
+    ledger: Option<Arc<BudgetLedger>>,
+    tenant_id: Option<String>,
+    id: Option<ReservationId>,
+}
+
+impl OwnedReservation {
+    fn from_guard(
+        guard: &mut ReservationGuard<'_>,
+        ledger: Option<Arc<BudgetLedger>>,
+        tenant_id: Option<String>,
+    ) -> Self {
+        debug_assert!(guard_ledger_matches(guard, &ledger));
+        Self {
+            ledger,
+            tenant_id,
+            id: guard.take(),
+        }
+    }
+
+    /// Normal end of the stream: settle the reservation at 0 (the streamed
+    /// path never charges — paid candidates are refused before dispatch) and
+    /// disarm Drop.
+    pub(crate) fn settle_zero(mut self) {
+        if let (Some(ledger), Some(id)) = (&self.ledger, self.id.take()) {
+            let _ = budget::settle(ledger, self.tenant_id.as_deref(), &id, 0);
+        }
+    }
+}
+
+impl Drop for OwnedReservation {
+    fn drop(&mut self) {
+        if let (Some(ledger), Some(id)) = (&self.ledger, self.id.take()) {
+            let _ = budget::release(ledger, self.tenant_id.as_deref(), &id);
+        }
+    }
+}
+
+fn guard_ledger_matches(guard: &ReservationGuard<'_>, ledger: &Option<Arc<BudgetLedger>>) -> bool {
+    match (guard.ledger, ledger) {
+        (Some(guard_ledger), Some(arc)) => std::ptr::eq(guard_ledger, arc.as_ref()),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -901,6 +977,11 @@ pub(crate) struct LocalExecutionContext<'a> {
     native: Option<&'a idoris_backend::NativeCompletionRequest>,
     supervisor: Option<&'a BoundSupervisor>,
     budget_ledger: Option<&'a BudgetLedger>,
+    /// The same ledger as `budget_ledger`, but as the `Arc` held by `AppState`.
+    /// Only the streamed path needs it: [`OwnedReservation`] moves the
+    /// reservation into the response body, so it must own an `Arc` clone
+    /// rather than borrow. Always set together with `budget_ledger`.
+    budget_ledger_arc: Option<&'a Arc<BudgetLedger>>,
     budget_event: Option<&'a crate::BudgetReservedEventContext>,
     dispatched_event: Option<&'a crate::DispatchedEventContext>,
     completed_event: Option<&'a crate::CompletedEventContext>,
@@ -926,6 +1007,7 @@ impl<'a> LocalExecutionContext<'a> {
             native: None,
             supervisor,
             budget_ledger,
+            budget_ledger_arc: None,
             budget_event,
             dispatched_event,
             completed_event,
@@ -959,6 +1041,13 @@ impl<'a> LocalExecutionContext<'a> {
         native: &'a idoris_backend::NativeCompletionRequest,
     ) -> Self {
         self.native = Some(native);
+        self
+    }
+
+    /// See the field doc — pass `state.budget_ledger.as_ref()` here and
+    /// `state.budget_ledger.as_deref()` as `budget_ledger`.
+    pub(crate) fn with_budget_ledger_arc(mut self, ledger: &'a Arc<BudgetLedger>) -> Self {
+        self.budget_ledger_arc = Some(ledger);
         self
     }
 }
@@ -1064,19 +1153,59 @@ pub(crate) async fn ensure_loaded(
         .map_err(EnsureLoadedError::Load)
 }
 
-async fn dispatch_local_inner(
-    selection: LocalSelection<'_>,
-    execution: LocalExecutionContext<'_>,
-    profile: &ParsedProfile,
-    input: DispatchInput<'_>,
-    messages: Vec<ChatMessage>,
+/// Everything the buffered and streamed local dispatch paths share, computed
+/// by [`prepare_local`]: candidate selection, Supervisor card match, budget
+/// reservation, provider-admission begin, the `budget.reserved` event, the
+/// Supervisor presence check, cancellation-on-drop, `ensure_loaded`, and the
+/// `dispatched` event. After this point the two paths diverge only in which
+/// Supervisor call they make (`chat` vs `open_chat_stream`).
+pub(crate) struct PreparedDispatch<'a> {
+    selected: Selected,
+    decision: Decision,
+    served_locality: Locality,
+    provider_id: String,
+    backend_model_id: String,
+    cost: idoris_contracts::provider::Cost,
+    is_paid: bool,
+    estimated_cost_minor: i64,
+    tenant_id: Option<&'a str>,
+    prompt: &'a str,
+    native: Option<&'a idoris_backend::NativeCompletionRequest>,
+    budget_ledger: Option<&'a BudgetLedger>,
+    budget_ledger_arc: Option<&'a Arc<BudgetLedger>>,
+    completed_event: Option<&'a crate::CompletedEventContext>,
+    budget_settled_event: Option<&'a crate::BudgetSettledEventContext>,
+    reservation: ReservationGuard<'a>,
+    provider_guard: ProviderGuard<'a>,
     cancel: CancellationToken,
-) -> Result<ChatOutcome, ObservedDispatchError> {
+    cancel_guard: CancelOnDrop,
+    supervisor: &'a BoundSupervisor,
+}
+
+pub(crate) enum PreparedLocal<'a> {
+    Ready(Box<PreparedDispatch<'a>>),
+    /// The prefix already failed (backend/budget failure after selection) —
+    /// callers return this as the ordinary `Ok(ChatOutcome { result: Err })`.
+    Failed(ChatOutcome),
+}
+
+/// The shared prefix of [`dispatch_local_inner`] and
+/// [`dispatch_local_stream_observed`] — see [`PreparedDispatch`]. Selection
+/// rejections and event-log failures propagate as `Err`; everything else
+/// comes back as [`PreparedLocal::Failed`].
+async fn prepare_local<'a>(
+    selection: LocalSelection<'a>,
+    execution: LocalExecutionContext<'a>,
+    profile: &'a ParsedProfile,
+    input: DispatchInput<'a>,
+    cancel: CancellationToken,
+) -> Result<PreparedLocal<'a>, ObservedDispatchError> {
     let LocalExecutionContext {
         provider_admission,
         native,
         supervisor,
         budget_ledger,
+        budget_ledger_arc,
         budget_event,
         dispatched_event,
         completed_event,
@@ -1101,14 +1230,14 @@ async fn dispatch_local_inner(
     let served_locality = selected.served_locality;
     // Fail closed before budget reservation or any Supervisor operation.
     if supervisor.is_some_and(|bound| !bound.matches(&selected.card)) {
-        return Ok(ChatOutcome {
+        return Ok(PreparedLocal::Failed(ChatOutcome {
             decision,
             served_locality,
             result: Err(DispatchFailure::Backend(
                 BackendError::supervisor_unavailable(),
             )),
             actual_cost_minor: None,
-        });
+        }));
     }
     let load_policy = selected.load_policy;
     let estimated_cost_minor = selected.estimated_cost_minor;
@@ -1120,7 +1249,7 @@ async fn dispatch_local_inner(
     // reservation row — and therefore its settlement — carries both.
     let budget_identity =
         budget::BudgetIdentity::resolve(budget_key_id, Some(&backend_model_id), &provider_id);
-    let mut reservation_guard = match ReservationGuard::reserve(
+    let reservation = match ReservationGuard::reserve(
         budget_ledger,
         tenant_id,
         &budget_identity,
@@ -1129,12 +1258,12 @@ async fn dispatch_local_inner(
     ) {
         Ok(guard) => guard,
         Err(err) => {
-            return Ok(ChatOutcome {
+            return Ok(PreparedLocal::Failed(ChatOutcome {
                 decision,
                 served_locality,
                 result: Err(DispatchFailure::Budget(err)),
                 actual_cost_minor: None,
-            });
+            }));
         }
     };
     let provider_guard = ProviderGuard::begin(
@@ -1150,20 +1279,20 @@ async fn dispatch_local_inner(
     {
         return Err(ObservedDispatchError::EventLogUnavailable);
     }
-    // From here on, `reservation_guard`'s Drop releases the reservation on
+    // From here on, `reservation`'s Drop releases the reservation on
     // any early return *and* on this future being dropped mid-`.await`
     // (client disconnect) — see its doc. Only the success path below
     // disarms it (via `take`) to settle instead.
 
     let Some(supervisor) = supervisor else {
-        return Ok(ChatOutcome {
+        return Ok(PreparedLocal::Failed(ChatOutcome {
             decision,
             served_locality,
             result: Err(DispatchFailure::Backend(
                 BackendError::supervisor_unavailable(),
             )),
             actual_cost_minor: None,
-        });
+        }));
     };
 
     // Cancelled on Drop too (in addition to whatever the caller does with
@@ -1171,7 +1300,7 @@ async fn dispatch_local_inner(
     // propagates into the same token the Supervisor/adapter call below
     // receives (see CancelOnDrop's doc) — an adapter that itself honors
     // cancellation can stop early.
-    let _cancel_guard = CancelOnDrop(cancel.clone());
+    let cancel_guard = CancelOnDrop::new(cancel.clone());
 
     // The pre-load preflight and the Supervisor's idempotent load are shared with `POST /v1/models/warmup`
     // (IDORIS-CORE S8): see [`ensure_loaded`].
@@ -1191,14 +1320,13 @@ async fn dispatch_local_inner(
                 err
             }
         };
-        return Ok(ChatOutcome {
+        return Ok(PreparedLocal::Failed(ChatOutcome {
             decision,
             served_locality,
             result: Err(DispatchFailure::Backend(err)),
             actual_cost_minor: None,
-        });
+        }));
     }
-    let supervisor = &supervisor.handle;
 
     if let Some(context) = dispatched_event
         && crate::append_dispatched(context, selected).await.is_err()
@@ -1206,7 +1334,66 @@ async fn dispatch_local_inner(
         return Err(ObservedDispatchError::EventLogUnavailable);
     }
 
+    Ok(PreparedLocal::Ready(Box::new(PreparedDispatch {
+        selected: selected.clone(),
+        decision,
+        served_locality,
+        provider_id,
+        backend_model_id,
+        cost,
+        is_paid,
+        estimated_cost_minor,
+        tenant_id,
+        prompt,
+        native,
+        budget_ledger,
+        budget_ledger_arc,
+        completed_event,
+        budget_settled_event,
+        reservation,
+        provider_guard,
+        cancel,
+        cancel_guard,
+        supervisor,
+    })))
+}
+
+async fn dispatch_local_inner(
+    selection: LocalSelection<'_>,
+    execution: LocalExecutionContext<'_>,
+    profile: &ParsedProfile,
+    input: DispatchInput<'_>,
+    messages: Vec<ChatMessage>,
+    cancel: CancellationToken,
+) -> Result<ChatOutcome, ObservedDispatchError> {
+    let prepared = match prepare_local(selection, execution, profile, input, cancel).await? {
+        PreparedLocal::Ready(prepared) => *prepared,
+        PreparedLocal::Failed(outcome) => return Ok(outcome),
+    };
+    let PreparedDispatch {
+        selected,
+        decision,
+        served_locality,
+        backend_model_id,
+        cost,
+        is_paid,
+        estimated_cost_minor,
+        tenant_id,
+        prompt,
+        native,
+        budget_ledger,
+        completed_event,
+        budget_settled_event,
+        mut reservation,
+        provider_guard,
+        cancel,
+        cancel_guard: _cancel_guard,
+        supervisor,
+        ..
+    } = prepared;
+
     let chat_result = supervisor
+        .handle
         .chat(
             ChatRequest {
                 native: native.cloned(),
@@ -1229,7 +1416,7 @@ async fn dispatch_local_inner(
         // Settling is best-effort (see `ChatOutcome::actual_cost_minor`'s
         // doc): a successful chat response is never withheld just
         // because the ledger write afterward had a problem.
-        match (budget_ledger, reservation_guard.take()) {
+        match (budget_ledger, reservation.take()) {
             (Some(ledger), Some(id)) => {
                 let actual = budget::estimate_actual_cost_minor(
                     &cost,
@@ -1252,14 +1439,14 @@ async fn dispatch_local_inner(
             Ok(response) => {
                 crate::append_completed_with_usage(
                     context,
-                    selected,
+                    &selected,
                     "success",
                     idoris_tenancy::budget::estimate_tokens(prompt, "unknown"),
                     idoris_tenancy::budget::estimate_tokens(&response.content, "unknown"),
                 )
                 .await
             }
-            Err(_) => crate::append_completed(context, selected, "failure").await,
+            Err(_) => crate::append_completed(context, &selected, "failure").await,
         };
         if append.is_err() {
             return Err(ObservedDispatchError::EventLogUnavailable);
@@ -1270,7 +1457,7 @@ async fn dispatch_local_inner(
     // fallible Completed append. A failed settled-event append cannot refund.
     if let Some(settled_minor) = actual_cost_minor
         && let Some(context) = budget_settled_event
-        && crate::append_budget_settled(context, selected, settled_minor)
+        && crate::append_budget_settled(context, &selected, settled_minor)
             .await
             .is_err()
     {
@@ -1290,6 +1477,121 @@ async fn dispatch_local_inner(
             result: Ok(response),
             actual_cost_minor,
         }),
+    }
+}
+
+/// A streamed on_demand/Supervisor completion whose upstream answered 2xx:
+/// the headers have arrived and `stream.body` is live. `child_cancel` is the
+/// token handed to the backend (cancelling it — or dropping the response
+/// body — aborts the upstream); `reservation` moved with the body so it can
+/// settle/release when the stream ends or is dropped.
+pub(crate) struct LocalStream {
+    pub(crate) decision: Decision,
+    pub(crate) served_locality: Locality,
+    pub(crate) stream: idoris_backend::ChatStream,
+    pub(crate) child_cancel: CancellationToken,
+    pub(crate) reservation: OwnedReservation,
+    pub(crate) completed_event: Option<crate::CompletedEventContext>,
+    pub(crate) provider_id: String,
+}
+
+pub(crate) enum StreamDispatch {
+    Stream(LocalStream),
+    /// `open_chat_stream` failed before any byte was streamed — handled
+    /// exactly like the buffered path's failure outcome.
+    Failed(ChatOutcome),
+}
+
+/// The streaming counterpart of [`dispatch_local_preselected_observed`]
+/// (wire contract 1.4.0, on_demand `stream=true`): runs the same shared
+/// prefix (card match, budget reservation, `budget.reserved`, CancelOnDrop,
+/// `ensure_loaded`, `dispatched`), then calls
+/// [`SupervisorHandle::open_chat_stream`]. On `Err` the failure is handled
+/// like the buffered path's (completed failure event + the same outcome the
+/// caller turns into `dispatch_failure_response` + cloud fallback); on `Ok`
+/// the returned stream is the caller's to forward, and the dispatch-lifetime
+/// guards are converted into ones that travel with the body:
+/// `cancel_guard` is disarmed (the handler returning must not cancel) and the
+/// backend gets `cancel.child_token()` instead, while the reservation becomes
+/// an [`OwnedReservation`] that settles at 0 on normal end and releases on
+/// drop. Paid candidates never reach here (the HTTP layer refuses them with
+/// 503 before any reservation).
+pub(crate) async fn dispatch_local_stream_observed(
+    selected: &Selected,
+    execution: LocalExecutionContext<'_>,
+    profile: &ParsedProfile,
+    input: DispatchInput<'_>,
+    messages: Vec<ChatMessage>,
+    cancel: CancellationToken,
+) -> Result<StreamDispatch, ObservedDispatchError> {
+    let mut prepared = match prepare_local(
+        LocalSelection::Preselected(selected),
+        execution,
+        profile,
+        input,
+        cancel,
+    )
+    .await?
+    {
+        PreparedLocal::Ready(prepared) => *prepared,
+        PreparedLocal::Failed(outcome) => return Ok(StreamDispatch::Failed(outcome)),
+    };
+    // The handler returns while the upstream stream is still live: disarm the
+    // dispatch-lifetime guard and hand the backend a child token instead.
+    prepared.cancel_guard.disarm();
+    let child_cancel = prepared.cancel.child_token();
+    let reservation = OwnedReservation::from_guard(
+        &mut prepared.reservation,
+        prepared.budget_ledger_arc.cloned(),
+        prepared.tenant_id.map(str::to_string),
+    );
+    let open_result = prepared
+        .supervisor
+        .handle
+        .open_chat_stream(
+            ChatRequest {
+                native: prepared.native.cloned(),
+                model: prepared.backend_model_id.clone(),
+                messages,
+            },
+            child_cancel.clone(),
+        )
+        .await;
+
+    let provider_outcome = match &open_result {
+        Ok(_) => ProviderOutcome::Success,
+        Err(error) => native_provider_outcome(error, &prepared.backend_model_id, false),
+    };
+    prepared.provider_guard.finish(provider_outcome);
+
+    match open_result {
+        Err(err) => {
+            // Same failure handling as the buffered path: completed failure
+            // event, then the caller's dispatch_failure_response + cloud
+            // fallback. The reservation guard's Drop releases it.
+            if let Some(context) = prepared.completed_event
+                && crate::append_completed(context, &prepared.selected, "failure")
+                    .await
+                    .is_err()
+            {
+                return Err(ObservedDispatchError::EventLogUnavailable);
+            }
+            Ok(StreamDispatch::Failed(ChatOutcome {
+                decision: prepared.decision,
+                served_locality: prepared.served_locality,
+                result: Err(DispatchFailure::Backend(err)),
+                actual_cost_minor: None,
+            }))
+        }
+        Ok(stream) => Ok(StreamDispatch::Stream(LocalStream {
+            decision: prepared.decision,
+            served_locality: prepared.served_locality,
+            stream,
+            child_cancel,
+            reservation,
+            completed_event: prepared.completed_event.cloned(),
+            provider_id: prepared.provider_id,
+        })),
     }
 }
 

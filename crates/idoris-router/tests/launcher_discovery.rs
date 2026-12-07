@@ -485,9 +485,9 @@ async fn discovery_file_has_the_specified_fields_permissions_and_launch_snapshot
     );
     assert_eq!(file["pid"].as_u64().unwrap(), u64::from(child.id()));
     assert_eq!(file["version"], env!("CARGO_PKG_VERSION"));
-    // 故意写死字面量：发现文件的 `contract_version` 等于 `/health.contract_version`，现为 1.3.0
+    // 故意写死字面量：发现文件的 `contract_version` 等于 `/health.contract_version`，现为 1.4.0
     // （再升版本时，这里与 TS、conformance 的期望一起改）。
-    assert_eq!(file["contract_version"], "1.3.0");
+    assert_eq!(file["contract_version"], "1.4.0");
     assert!(file["started_at_ms"].as_u64().unwrap() > 1_735_689_600_000);
 
     // 紧凑的一行 JSON 加 LF，≤ 4096 字节，0600，属主是当前用户；不含 Admin token。
