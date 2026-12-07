@@ -323,7 +323,11 @@ async fn bundled_config_starts_from_an_unrelated_working_directory() {
     // `stream: true` itself is accepted since wire 1.4.0; it is still refused with tools.
     for (field, value, reason) in [
         ("stream", serde_json::json!("true"), "unsupported_stream"),
-        ("tool_choice", serde_json::json!("auto"), "unsupported_stream"),
+        (
+            "tool_choice",
+            serde_json::json!("auto"),
+            "unsupported_stream",
+        ),
         (
             "temperature",
             serde_json::json!(0.2),
