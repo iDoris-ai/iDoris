@@ -33,7 +33,7 @@ use crate::eviction::{
     Snapshot, occupies_budget, plan_eviction,
 };
 use crate::global_capacity::CapacityCharge;
-use crate::types::{BackendStatus, ChatRequest, ChatResponse, ModelInfo, Pressure};
+use crate::types::{BackendStatus, ChatRequest, ChatResponse, ChatStream, ModelInfo, Pressure};
 
 type LoadReply = oneshot::Sender<Result<(), BackendError>>;
 
@@ -62,7 +62,12 @@ pub struct SupervisorConfig {
     /// and loading, which stay under `adapter_call_timeout`). Generation
     /// legitimately outlasts management calls. Equal adapter and Supervisor
     /// chat deadlines may race; neither is guaranteed to report first.
+    /// For a stream this bounds only the wait for response headers.
     pub chat_call_timeout: std::time::Duration,
+    /// Max silence between streamed chunks after the headers. A longer gap
+    /// ends the stream with [`BackendError::AdapterTimedOut`] and then
+    /// releases the in-flight slot.
+    pub stream_idle_timeout: std::time::Duration,
     /// Poll interval/attempt bound for [`confirm_memory_released`] — used
     /// after an eviction's `unload`s (before the new model's `load`) and
     /// before an OOM retry, never blocking either forever.
@@ -81,6 +86,7 @@ impl Default for SupervisorConfig {
             probe_max_attempts: 50,
             adapter_call_timeout: std::time::Duration::from_secs(30),
             chat_call_timeout: std::time::Duration::from_secs(120),
+            stream_idle_timeout: std::time::Duration::from_secs(30),
             release_confirm_interval: std::time::Duration::from_millis(20),
             release_confirm_max_attempts: 10,
             oom_retry_backoff: std::time::Duration::from_millis(100),
@@ -98,10 +104,10 @@ struct ModelSlot {
     last_used_seq: u64,
     /// Policy last accepted; compared by exact equality to decide merge vs. a new op.
     policy: LoadPolicy,
-    /// Number of `chat` calls currently dispatched to this model — see
-    /// `ActorMsg::ChatDone`. Excludes it from eviction while nonzero, and
-    /// an explicit `unload` defers its actual adapter call until this
-    /// drains to 0 (see `handle_unload`).
+    /// Number of `chat` calls and open chat streams currently dispatched to
+    /// this model — see `ActorMsg::ChatDone`. Excludes it from eviction
+    /// while nonzero, and an explicit `unload` defers its actual adapter
+    /// call until this drains to 0 (see `handle_unload`).
     inflight: u32,
     /// A load or readiness probe had an unconfirmed outcome. The engine
     /// may still finish allocating after any unload/status response; without
@@ -128,6 +134,13 @@ enum Command {
         req: ChatRequest,
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<ChatResponse, BackendError>>,
+    },
+    /// Streamed chat. Admission matches [`Command::Chat`]; the in-flight
+    /// slot lasts until the body ends or is dropped, not until the headers.
+    ChatStream {
+        req: ChatRequest,
+        cancel: CancellationToken,
+        reply: oneshot::Sender<Result<crate::types::ChatStream, BackendError>>,
     },
     Load {
         id: String,
@@ -359,10 +372,12 @@ impl SupervisorHandle {
         &self,
         req: ChatRequest,
         cancel: CancellationToken,
-    ) -> Result<crate::types::ChatStream, BackendError> {
-        // SKELETON: implemented in the backend half of feat/supervisor-stream.
-        let _ = (req, cancel);
-        Err(BackendError::invalid_request("open_chat_stream is not implemented yet"))
+    ) -> Result<ChatStream, BackendError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(ActorMsg::Cmd(Command::ChatStream { req, cancel, reply }))
+            .await?;
+        rx.await
+            .map_err(|_| BackendError::supervisor_unavailable())?
     }
 
     pub async fn load(
@@ -469,7 +484,7 @@ impl SupervisorHandle {
     }
 
     /// Stop admitting new work (IDORIS-CORE S6): from the moment this returns, a `load`, `unload`,
-    /// `chat` or `list` is answered [`BackendError::SupervisorUnavailable`] without touching the adapter
+    /// `chat`, streamed chat, or `list` is answered [`BackendError::SupervisorUnavailable`] without touching the adapter
     /// or the ledger. Work already admitted **keeps running** to its end (against the engine process it
     /// was admitted for, with that process's credentials): wait for it with [`Self::is_quiescent`]. `status`
     /// and `is_ready` still answer from the ledger. Idempotent.
@@ -765,6 +780,162 @@ where
     match tokio::time::timeout(timeout, fut).await {
         Ok(result) => result,
         Err(_) => Err(BackendError::adapter_timed_out(model_id)),
+    }
+}
+
+/// One-shot reply that can be filled from the stream task or, if that task
+/// panics first, from the task that owns the permit.
+struct ReplyOnce<T> {
+    slot: Arc<std::sync::Mutex<Option<oneshot::Sender<T>>>>,
+}
+
+impl<T> Clone for ReplyOnce<T> {
+    fn clone(&self) -> Self {
+        Self {
+            slot: Arc::clone(&self.slot),
+        }
+    }
+}
+
+impl<T> ReplyOnce<T> {
+    fn new(sender: oneshot::Sender<T>) -> Self {
+        Self {
+            slot: Arc::new(std::sync::Mutex::new(Some(sender))),
+        }
+    }
+
+    /// `true` when this call delivered `value`. A lost lock or a reply that
+    /// was already taken (the caller is gone, or a panic path lost the race)
+    /// delivers nothing.
+    fn send(&self, value: T) -> bool {
+        let Ok(mut guard) = self.slot.lock() else {
+            return false;
+        };
+        let Some(sender) = guard.take() else {
+            return false;
+        };
+        sender.send(value).is_ok()
+    }
+}
+
+struct ChatStreamDispatch {
+    adapter: Arc<dyn RuntimeAdapter>,
+    req: ChatRequest,
+    cancel: CancellationToken,
+    reply: oneshot::Sender<Result<ChatStream, BackendError>>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    ownership: Option<Arc<crate::load_fence::LoadFence>>,
+    generation: Option<u64>,
+    header_timeout: std::time::Duration,
+    idle_timeout: std::time::Duration,
+    self_tx: mpsc::WeakSender<ActorMsg>,
+}
+
+/// Outer task holds the call permit and the load-fence ownership until the
+/// body task ends (including a panic). `ChatDone` is sent from here, never
+/// from a `Drop` impl: dropping the stream only closes the chunk channel.
+fn spawn_chat_stream(dispatch: ChatStreamDispatch) {
+    let ChatStreamDispatch {
+        adapter,
+        req,
+        cancel,
+        reply,
+        permit,
+        ownership,
+        generation,
+        header_timeout,
+        idle_timeout,
+        self_tx,
+    } = dispatch;
+    let reply = ReplyOnce::new(reply);
+    tokio::spawn(async move {
+        let _ownership = ownership;
+        let _permit = permit;
+        let model = req.model.clone();
+        let reply_after_panic = reply.clone();
+        let inner_ownership = _ownership.clone();
+        let model_for_inner = model.clone();
+        let inner = tokio::spawn(crate::generation::scoped(generation, async move {
+            let _ownership = inner_ownership;
+            let opened = with_adapter_timeout(
+                adapter.open_chat_stream(req, cancel.clone()),
+                header_timeout,
+                &model_for_inner,
+            )
+            .await;
+            let upstream = match opened {
+                Ok(stream) => stream,
+                Err(err) => {
+                    reply.send(Err(err));
+                    return;
+                }
+            };
+            let (tx, rx) = mpsc::channel(1);
+            let content_type = upstream.content_type.clone();
+            if !reply.send(Ok(ChatStream::from_receiver(content_type, rx))) {
+                return;
+            }
+            forward_stream_body(upstream, tx, cancel, idle_timeout, model_for_inner).await;
+        }));
+        if let Err(join_err) = inner.await {
+            reply_after_panic.send(Err(BackendError::adapter_panicked(
+                &model,
+                join_err.to_string(),
+            )));
+        }
+        if let Some(tx) = self_tx.upgrade() {
+            // The actor is gone when this fails; nothing is left to account.
+            let _ = tx.send(ActorMsg::ChatDone { model }).await;
+        }
+    });
+}
+
+/// Copy upstream chunks until the body ends, the caller drops the stream,
+/// `cancel` fires, or a chunk gap exceeds `idle_timeout`.
+async fn forward_stream_body(
+    mut upstream: ChatStream,
+    tx: mpsc::Sender<crate::types::ChatStreamChunk>,
+    cancel: CancellationToken,
+    idle_timeout: std::time::Duration,
+    model: String,
+) {
+    loop {
+        let read = tokio::time::timeout(
+            idle_timeout,
+            std::future::poll_fn(|cx| upstream.body.as_mut().poll_next(cx)),
+        );
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            () = tx.closed() => break,
+            result = &mut read => {
+                match result {
+                    Err(_elapsed) => {
+                        let idle = Err(BackendError::adapter_timed_out(&model));
+                        tokio::select! {
+                            biased;
+                            () = tx.closed() => {}
+                            // A closed channel means the caller already dropped the stream.
+                            _ = tx.send(idle) => {}
+                        }
+                        break;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(item)) => {
+                        let stop = item.is_err();
+                        let delivered = tokio::select! {
+                            biased;
+                            () = tx.closed() => false,
+                            send_result = tx.send(item) => send_result.is_ok(),
+                        };
+                        if !delivered || stop {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1192,7 +1363,7 @@ struct Env<'a> {
     aggregate_covered: HashMap<String, f64>,
     runtime_capacity: Option<StartupCapacityTracking>,
     startup_error: Option<BackendError>,
-    /// [`SupervisorHandle::close_admission`]: refuse every new `load`, `unload`, `chat` and `list` (work already
+    /// [`SupervisorHandle::close_admission`]: refuse every new `load`, `unload`, `chat`, streamed chat, and `list` (work already
     /// admitted keeps running). Open at start; closed and reopened only by the engine's lifecycle owner.
     admission_closed: bool,
 }
@@ -2202,6 +2373,9 @@ async fn run_actor(
                     Command::Chat { reply, .. } => {
                         let _ = reply.send(Err(BackendError::invariant_violation(msg)));
                     }
+                    Command::ChatStream { reply, .. } => {
+                        let _ = reply.send(Err(BackendError::invariant_violation(msg)));
+                    }
                     Command::Load { reply, .. } => {
                         let _ = reply.send(Err(BackendError::invariant_violation(msg)));
                     }
@@ -2380,6 +2554,52 @@ async fn run_actor(
                             if let Some(tx) = self_tx.upgrade() {
                                 let _ = tx.send(ActorMsg::ChatDone { model }).await;
                             }
+                        });
+                    }
+                }
+            }
+
+            ActorMsg::Cmd(Command::ChatStream { req, cancel, reply }) => {
+                if env.admission_closed {
+                    let _ = reply.send(Err(BackendError::supervisor_unavailable()));
+                    continue;
+                }
+                if let Some(err) = &env.startup_error {
+                    let _ = reply.send(Err(err.clone()));
+                    continue;
+                }
+                match models.get(&req.model) {
+                    None => {
+                        let _ = reply.send(Err(BackendError::model_not_found(&req.model)));
+                    }
+                    Some(slot) if slot.state != ModelState::Ready => {
+                        let _ = reply.send(Err(not_ready_error(&req.model, slot.state)));
+                    }
+                    Some(_) => {
+                        let Ok(permit) = call_slots.clone().try_acquire_owned() else {
+                            let _ = reply.send(Err(BackendError::busy(
+                                "concurrent adapter-call limit reached",
+                                None,
+                                None,
+                            )));
+                            continue;
+                        };
+                        next_seq += 1;
+                        if let Some(slot) = models.get_mut(&req.model) {
+                            slot.last_used_seq = next_seq;
+                            slot.inflight += 1;
+                        }
+                        spawn_chat_stream(ChatStreamDispatch {
+                            adapter: adapter.clone(),
+                            req,
+                            cancel,
+                            reply,
+                            permit,
+                            ownership: load_fence.clone(),
+                            generation: adapter.engine_generation(),
+                            header_timeout: config.chat_call_timeout,
+                            idle_timeout: config.stream_idle_timeout,
+                            self_tx: self_tx.clone(),
                         });
                     }
                 }
@@ -2647,6 +2867,12 @@ async fn run_actor(
                 match models.get_mut(&model) {
                     Some(slot) => {
                         slot.inflight = slot.inflight.saturating_sub(1);
+                        // Idleness counts from completion. A non-stream chat already
+                        // stamped `last_used_seq` when it was admitted; stamping it
+                        // again records the finish, which is a later use, so LRU
+                        // order among sequential chats is unchanged.
+                        next_seq += 1;
+                        slot.last_used_seq = next_seq;
                         let inflight = slot.inflight;
                         if inflight == 0
                             && let Some(active) = active_op.as_mut()
@@ -2677,7 +2903,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::mock::MockAdapter;
+    use crate::mock::{MockAdapter, MockStreamStep};
     use crate::types::ModelInfo;
 
     /// Simulates an engine-confirmed load followed by a deterministic
@@ -3787,6 +4013,13 @@ mod tests {
             _cancel: CancellationToken,
         ) -> Result<ChatResponse, BackendError> {
             panic!("ChatPanicsAdapter::chat always panics (test double)");
+        }
+        async fn open_chat_stream(
+            &self,
+            _req: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ChatStream, BackendError> {
+            panic!("ChatPanicsAdapter::open_chat_stream always panics (test double)");
         }
     }
 
@@ -5510,5 +5743,248 @@ mod tests {
             ),
             Duration::MAX
         );
+    }
+
+    fn stream_request(model: &str) -> ChatRequest {
+        ChatRequest {
+            native: None,
+            model: model.to_string(),
+            messages: vec![],
+        }
+    }
+
+    async fn next_chunk(stream: &mut ChatStream) -> Option<crate::types::ChatStreamChunk> {
+        std::future::poll_fn(|cx| stream.body.as_mut().poll_next(cx)).await
+    }
+
+    /// A live stream holds `inflight`: the model is not evicted, and an
+    /// explicit unload waits. Dropping the stream delivers `ChatDone`, the
+    /// count returns to 0, and the deferred unload runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_stream_counts_as_inflight_and_defers_unload_until_dropped() {
+        let adapter = Arc::new(MockAdapter::new(evictable_catalog()));
+        let handle = Supervisor::spawn(adapter.clone(), tight_budget_config()).expect("spawn");
+        handle
+            .load("a", 20.0, on_demand_policy())
+            .await
+            .expect("load a");
+        adapter.set_stream_script(
+            "a",
+            vec![MockStreamStep::Wait(std::time::Duration::from_secs(3600))],
+        );
+        let stream = handle
+            .open_chat_stream(stream_request("a"), CancellationToken::new())
+            .await
+            .expect("headers");
+        assert!(
+            !handle.is_quiescent().await.expect("quiescent"),
+            "an open stream is in flight"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let err = no_hang(handle.load("b", 20.0, on_demand_policy()))
+            .await
+            .expect_err("a streamed model is not evictable");
+        assert_eq!(err.reason_code(), "eviction_impossible");
+        assert_eq!(adapter.unload_call_count("a"), 0);
+        let unload = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.unload("a").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            adapter.unload_call_count("a"),
+            0,
+            "unload stays deferred while the stream is open"
+        );
+        let rejected =
+            no_hang(handle.open_chat_stream(stream_request("a"), CancellationToken::new()))
+                .await
+                .expect_err("Stopping rejects a new stream");
+        assert_eq!(rejected.reason_code(), "model_unavailable");
+        drop(stream);
+        no_hang(unload)
+            .await
+            .expect("join")
+            .expect("deferred unload runs after the stream is dropped");
+        assert_eq!(adapter.unload_call_count("a"), 1);
+        assert!(handle.is_quiescent().await.expect("quiescent"));
+    }
+
+    /// `chat_call_timeout` bounds the wait for headers. Once those arrive, the
+    /// body may run longer than that deadline.
+    #[tokio::test(start_paused = true)]
+    async fn chat_call_timeout_bounds_only_stream_headers() {
+        let adapter = Arc::new(MockAdapter::new(catalog()));
+        let handle = Supervisor::spawn(
+            adapter.clone(),
+            SupervisorConfig {
+                chat_call_timeout: std::time::Duration::from_millis(50),
+                stream_idle_timeout: std::time::Duration::from_secs(5),
+                ..SupervisorConfig::default()
+            },
+        )
+        .expect("spawn");
+        handle
+            .load("a", 4.0, on_demand_policy())
+            .await
+            .expect("load a");
+
+        adapter.set_stream_header_delay("a", std::time::Duration::from_secs(3600));
+        let err = handle
+            .open_chat_stream(stream_request("a"), CancellationToken::new())
+            .await
+            .expect_err("slow headers hit chat_call_timeout");
+        assert_eq!(err.reason_code(), "adapter_timed_out");
+        assert!(handle.is_quiescent().await.expect("released"));
+
+        adapter.set_stream_header_delay("a", std::time::Duration::from_millis(10));
+        adapter.set_stream_script(
+            "a",
+            vec![
+                MockStreamStep::Chunk(b"one".to_vec()),
+                MockStreamStep::Wait(std::time::Duration::from_millis(200)),
+                MockStreamStep::Chunk(b"two".to_vec()),
+            ],
+        );
+        let mut stream = handle
+            .open_chat_stream(stream_request("a"), CancellationToken::new())
+            .await
+            .expect("headers inside the 50ms budget");
+        let first = next_chunk(&mut stream).await.expect("chunk").expect("ok");
+        assert_eq!(first.as_ref(), b"one");
+        let second = next_chunk(&mut stream).await.expect("chunk").expect("ok");
+        assert_eq!(
+            second.as_ref(),
+            b"two",
+            "the body continues after chat_call_timeout would have fired"
+        );
+        assert!(next_chunk(&mut stream).await.is_none());
+        drop(stream);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            handle
+                .is_quiescent()
+                .await
+                .expect("released after the body")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_idle_timeout_ends_the_body_and_releases_inflight() {
+        let adapter = Arc::new(MockAdapter::new(catalog()));
+        let handle = Supervisor::spawn(
+            adapter.clone(),
+            SupervisorConfig {
+                stream_idle_timeout: std::time::Duration::from_millis(50),
+                ..SupervisorConfig::default()
+            },
+        )
+        .expect("spawn");
+        handle
+            .load("a", 4.0, on_demand_policy())
+            .await
+            .expect("load a");
+        adapter.set_stream_script(
+            "a",
+            vec![
+                MockStreamStep::Chunk(b"one".to_vec()),
+                MockStreamStep::Wait(std::time::Duration::from_secs(3600)),
+                MockStreamStep::Chunk(b"late".to_vec()),
+            ],
+        );
+        let mut stream = handle
+            .open_chat_stream(stream_request("a"), CancellationToken::new())
+            .await
+            .expect("headers");
+        let first = next_chunk(&mut stream).await.expect("chunk").expect("ok");
+        assert_eq!(first.as_ref(), b"one");
+        let err = next_chunk(&mut stream).await.expect("idle error");
+        assert_eq!(err.expect_err("gap").reason_code(), "adapter_timed_out");
+        assert!(next_chunk(&mut stream).await.is_none());
+        drop(stream);
+        no_hang(handle.unload("a"))
+            .await
+            .expect("inflight released after the idle timeout");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_open_chat_stream_does_not_leak_inflight() {
+        let adapter = Arc::new(ChatPanicsAdapter {
+            fence_path: std::sync::OnceLock::new(),
+        });
+        let handle = Supervisor::spawn(adapter, SupervisorConfig::default()).expect("spawn");
+        no_hang(handle.load("a", 4.0, on_demand_policy()))
+            .await
+            .expect("load a");
+        let err = no_hang(handle.open_chat_stream(stream_request("a"), CancellationToken::new()))
+            .await
+            .expect_err("panic surfaces");
+        assert_eq!(err.reason_code(), "adapter_panicked");
+        no_hang(handle.unload("a"))
+            .await
+            .expect("unload completes; inflight was not leaked");
+        no_hang(handle.load("b", 4.0, on_demand_policy()))
+            .await
+            .expect("other ids stay free");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_chat_stream_is_rejected_when_admission_is_closed_the_model_is_not_ready_or_permits_are_exhausted()
+     {
+        let adapter = Arc::new(MockAdapter::new(catalog()));
+        let handle = Supervisor::spawn(
+            adapter.clone(),
+            SupervisorConfig {
+                max_concurrent_adapter_calls: 1,
+                ..SupervisorConfig::default()
+            },
+        )
+        .expect("spawn");
+
+        let missing = handle
+            .open_chat_stream(stream_request("a"), CancellationToken::new())
+            .await
+            .expect_err("not loaded");
+        assert_eq!(missing.reason_code(), "model_not_found");
+
+        handle
+            .load("a", 4.0, on_demand_policy())
+            .await
+            .expect("load a");
+        handle.unload("a").await.expect("unload a");
+        let stopped = handle
+            .open_chat_stream(stream_request("a"), CancellationToken::new())
+            .await
+            .expect_err("Stopped is not Ready");
+        assert_eq!(stopped.reason_code(), "model_unavailable");
+
+        handle
+            .load("a", 4.0, on_demand_policy())
+            .await
+            .expect("reload a");
+        handle.close_admission().await.expect("close");
+        let closed = handle
+            .open_chat_stream(stream_request("a"), CancellationToken::new())
+            .await
+            .expect_err("admission closed");
+        assert_eq!(closed.reason_code(), "supervisor_unavailable");
+        handle.reopen_admission().await.expect("reopen");
+
+        adapter.set_stream_script(
+            "a",
+            vec![MockStreamStep::Wait(std::time::Duration::from_secs(3600))],
+        );
+        let held = handle
+            .open_chat_stream(stream_request("a"), CancellationToken::new())
+            .await
+            .expect("holds the only permit");
+        let busy = handle
+            .open_chat_stream(stream_request("a"), CancellationToken::new())
+            .await
+            .expect_err("permit exhausted");
+        assert_eq!(busy.reason_code(), "supervisor_busy");
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(handle.is_quiescent().await.expect("permit released"));
     }
 }

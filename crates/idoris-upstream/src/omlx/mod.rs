@@ -34,8 +34,8 @@ use std::time::Duration;
 use admin::AdminRequestError;
 
 use idoris_backend::{
-    BackendError, BackendStatus, ChatRequest, ChatResponse, LOAD_CONFIRMATION_FLOOR, ModelInfo,
-    RuntimeAdapter,
+    BackendError, BackendStatus, ChatRequest, ChatResponse, ChatStream, LOAD_CONFIRMATION_FLOOR,
+    ModelInfo, RuntimeAdapter,
 };
 use idoris_contracts::LoadPolicy;
 use idoris_contracts::load_policy::LoadMode;
@@ -818,6 +818,118 @@ impl OmlxAdapter {
             }
         }
     }
+
+    /// Streaming `POST /v1/chat/completions`. Returns when the response headers
+    /// arrive. `req.native` is required: its parameters (including `stream`,
+    /// `stream_options`, `disable_thinking`, and `chat_template_kwargs`) are
+    /// forwarded unchanged by [`crate::native_completion_wire::request_body`].
+    /// The body is the upstream bytes, unparsed. `cancel` drops the response.
+    pub async fn open_chat_stream(
+        &self,
+        req: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<ChatStream, BackendError> {
+        if cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        if req.native.is_none() {
+            return Err(BackendError::invalid_request(
+                "streaming requires a native completion request",
+            ));
+        }
+        let body = crate::native_completion_wire::request_body(&req, &req.model);
+        let credential = self.credential().await?;
+        let client = credential.client(&self.client);
+        let base_url = credential.base_url(&self.base_url);
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(BackendError::cancelled()),
+            result = http::post_for_response(
+                &client,
+                &base_url,
+                "/v1/chat/completions",
+                credential.key(),
+                self.chat_timeout,
+                &body,
+                credential.authorization(),
+            ) => result?,
+        };
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        Ok(ChatStream {
+            content_type,
+            body: Box::pin(SseBody::new(response, credential, cancel)),
+        })
+    }
+}
+
+/// Upstream body of a streamed completion: the raw response bytes, chunk by chunk. Holds the request
+/// credential (an in-flight operation the engine manager waits on) until the stream is dropped.
+struct SseBody {
+    _credential: Credential,
+    pending: Option<std::pin::Pin<Box<dyn std::future::Future<Output = SsePull> + Send>>>,
+}
+
+type SsePull = Option<(Result<bytes::Bytes, BackendError>, Option<SseReading>)>;
+
+struct SseReading {
+    response: reqwest::Response,
+    cancel: CancellationToken,
+}
+
+impl SseBody {
+    fn new(response: reqwest::Response, credential: Credential, cancel: CancellationToken) -> Self {
+        Self {
+            _credential: credential,
+            pending: Some(Box::pin(pull_sse(SseReading { response, cancel }))),
+        }
+    }
+}
+
+/// One read: `None` at the end (EOF or `cancel`), else the chunk and, unless it was an error, the state
+/// for the next read.
+async fn pull_sse(reading: SseReading) -> SsePull {
+    let SseReading {
+        mut response,
+        cancel,
+    } = reading;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        chunk = response.chunk() => match chunk {
+            Ok(Some(bytes)) => Some((Ok(bytes), Some(SseReading { response, cancel }))),
+            Ok(None) => None,
+            Err(err) => Some((
+                Err(http::transport_error("POST", "/v1/chat/completions", &err)),
+                None,
+            )),
+        },
+    }
+}
+
+impl futures_core::Stream for SseBody {
+    type Item = Result<bytes::Bytes, BackendError>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(pending) = this.pending.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let std::task::Poll::Ready(pulled) = pending.as_mut().poll(cx) else {
+            return std::task::Poll::Pending;
+        };
+        this.pending = None;
+        std::task::Poll::Ready(pulled.map(|(item, next)| {
+            this.pending = next.map(|reading| Box::pin(pull_sse(reading)) as _);
+            item
+        }))
+    }
 }
 
 /// `body.choices[0].message.content`, defaulting to `""` when any step of
@@ -921,6 +1033,14 @@ impl RuntimeAdapter for OmlxAdapter {
         cancel: CancellationToken,
     ) -> Result<ChatResponse, BackendError> {
         Self::chat(self, req, cancel).await
+    }
+
+    async fn open_chat_stream(
+        &self,
+        req: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<ChatStream, BackendError> {
+        Self::open_chat_stream(self, req, cancel).await
     }
 }
 
@@ -2016,6 +2136,134 @@ mod tests {
         assert!(msg.contains("400"));
         assert!(!msg.contains("bad-request-body-should-not-leak"));
         assert!(!msg.contains("test-key-should-never-leak"));
+    }
+
+    fn streaming_request() -> ChatRequest {
+        let mut parameters = serde_json::Map::new();
+        parameters.insert("stream".into(), serde_json::json!(true));
+        parameters.insert(
+            "stream_options".into(),
+            serde_json::json!({"include_usage": true}),
+        );
+        parameters.insert("disable_thinking".into(), serde_json::json!(true));
+        parameters.insert(
+            "chat_template_kwargs".into(),
+            serde_json::json!({"enable_thinking": false}),
+        );
+        ChatRequest {
+            native: Some(idoris_backend::NativeCompletionRequest {
+                messages: vec![serde_json::json!({"role": "user", "content": "hi"})],
+                parameters,
+            }),
+            model: "qwen3-8b".to_string(),
+            messages: vec![],
+        }
+    }
+
+    async fn collect_stream(stream: &mut ChatStream) -> Vec<Result<bytes::Bytes, BackendError>> {
+        let mut chunks = Vec::new();
+        while let Some(chunk) =
+            std::future::poll_fn(|cx| stream.body.as_mut().poll_next(cx)).await
+        {
+            chunks.push(chunk);
+        }
+        chunks
+    }
+
+    #[tokio::test]
+    async fn open_chat_stream_forwards_sse_bytes_and_the_native_request_unchanged() {
+        let server = MockServer::start().await;
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let adapter = adapter_for(&server).await;
+        let mut stream = adapter
+            .open_chat_stream(streaming_request(), CancellationToken::new())
+            .await
+            .expect("headers");
+        assert_eq!(stream.content_type.as_deref(), Some("text/event-stream"));
+        let chunks = collect_stream(&mut stream).await;
+        let mut body = Vec::new();
+        for chunk in chunks {
+            body.extend_from_slice(&chunk.expect("sse chunk"));
+        }
+        assert_eq!(body, sse.as_bytes());
+
+        let requests = server.received_requests().await.expect("requests");
+        let json: serde_json::Value = requests[0].body_json().expect("json body");
+        assert_eq!(json["stream"], true);
+        assert_eq!(json["stream_options"]["include_usage"], true);
+        assert_eq!(json["disable_thinking"], true);
+        assert_eq!(json["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(json["model"], "qwen3-8b");
+        assert_eq!(json["messages"][0]["content"], "hi");
+    }
+
+    #[tokio::test]
+    async fn open_chat_stream_on_4xx_reports_upstream_error_without_leaking_the_api_key() {
+        let server = MockServer::start().await;
+        mount_all(
+            &server,
+            vec![(
+                "POST",
+                "/v1/chat/completions",
+                ResponseTemplate::new(400).set_body_string("bad-request-body-should-not-leak"),
+            )],
+        )
+        .await;
+        let adapter = adapter_for(&server).await;
+        let err = adapter
+            .open_chat_stream(streaming_request(), CancellationToken::new())
+            .await
+            .expect_err("4xx must fail before any chunk");
+        let msg = err.to_string();
+        assert!(msg.contains("400"), "{msg}");
+        assert!(!msg.contains("bad-request-body-should-not-leak"), "{msg}");
+        assert!(!msg.contains("test-key-should-never-leak"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn open_chat_stream_fails_immediately_on_an_already_cancelled_token() {
+        let server = MockServer::start().await;
+        let adapter = adapter_for(&server).await;
+        let token = CancellationToken::new();
+        token.cancel();
+        let err = adapter
+            .open_chat_stream(streaming_request(), token)
+            .await
+            .expect_err("a pre-cancelled token must short-circuit");
+        assert_eq!(err.reason_code(), "cancelled");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn open_chat_stream_rejects_a_request_without_native_parameters() {
+        let server = MockServer::start().await;
+        let adapter = adapter_for(&server).await;
+        let err = adapter
+            .open_chat_stream(chat_request(), CancellationToken::new())
+            .await
+            .expect_err("native is required");
+        assert_eq!(err.reason_code(), "invalid_request");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty()
+        );
     }
 
     /// `OmlxAdapter` must be usable as `Box<dyn RuntimeAdapter>` — the

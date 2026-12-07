@@ -114,3 +114,32 @@ impl std::fmt::Debug for ChatStream {
             .finish_non_exhaustive()
     }
 }
+
+impl ChatStream {
+    /// The receiving half of a chunk channel, as a [`ChatStream`] body.
+    pub(crate) fn from_receiver(
+        content_type: Option<String>,
+        rx: tokio::sync::mpsc::Receiver<ChatStreamChunk>,
+    ) -> Self {
+        Self {
+            content_type,
+            body: Box::pin(ChunkReceiver { rx }),
+        }
+    }
+}
+
+/// [`ChatStream`] body backed by a tokio channel. Dropping it closes the channel.
+struct ChunkReceiver {
+    rx: tokio::sync::mpsc::Receiver<ChatStreamChunk>,
+}
+
+impl futures_core::Stream for ChunkReceiver {
+    type Item = ChatStreamChunk;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.get_mut().rx.poll_recv(cx)
+    }
+}

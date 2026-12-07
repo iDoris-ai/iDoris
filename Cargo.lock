@@ -1272,6 +1272,7 @@ name = "idoris-upstream"
 version = "0.6.1"
 dependencies = [
  "async-trait",
+ "bytes",
  "futures-core",
  "genai",
  "idoris-backend",
