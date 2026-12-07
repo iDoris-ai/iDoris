@@ -923,11 +923,11 @@ Agent24 经 agent24d 的 `/api/v1/idoris/*` 访问 Admin（R12-Q3）。Settings 
 
 1. **接受 `stream=true`**：`POST /v1/chat/completions` 路由到 on_demand（Supervisor）模型时接受 `stream=true`（此前一律 400 `unsupported_stream`）。上游的 SSE 逐块原样转发，iDoris 不解析、不改写 `delta.content` 与 `delta.reasoning`，流以上游的 `data: [DONE]` 结束。`stream` 不是布尔值时仍是 400。
 2. **响应头与失败**：`X-iDoris-Served-Locality` 与 `X-iDoris-Record-Id` 在第一帧之前随响应头发出。准入、参数校验、预算、加载以及上游在响应头之前的失败，照常返回非 200 的 JSON 错误，不开流；只有这类失败才会走云端兜底。流式响应不带 `X-iDoris-Cost-Minor`。
-3. **生成期间保持占用**：从开流到流结束，或调用方断开，模型都算在用：不会被驱逐，延后的卸载也要等流结束才执行；空闲从流结束起算。调用方断开时，iDoris 取消上游请求并释放占用。响应头之前的等待受 chat 调用超时限制（缺省 120 秒）；开流之后不限总时长，只限相邻两块之间的间隔（缺省 30 秒）。
+3. **生成期间保持占用**：从开流到流结束，或调用方断开，模型都算在用：不会被驱逐，延后的卸载也要等流结束才执行；空闲从流结束起算。调用方断开时，iDoris 取消上游请求并释放占用。响应头之前的等待受 chat 调用超时限制（缺省 120 秒）；开流之后不限总时长，只限相邻两块之间的间隔（缺省 30 秒）。调用方保持连接却不再读取时，由数据端口监听器的写超时（缺省 30 秒）断开连接，随后同样取消上游、释放占用。
 4. **参数**：`disable_thinking` 与 `chat_template_kwargs.enable_thinking` 在流式下原样透传，与非流式相同。新增放行 `stream_options`，只允许 `{"include_usage": <bool>}`，并且只能与 `stream=true` 同时出现，其他形状一律 400 `unsupported_parameter`。`include_usage=true` 时，上游的 usage 帧原样转发。
 5. **暂不支持的组合**：`stream=true` 与 `tools`、`tool_choice`、`parallel_tool_calls` 中任意一个同时出现，返回 400 `unsupported_stream`，上游零请求。付费候选不支持流式，返回 503 `paid_proxy_unavailable`，与 resident 路径相同。只有 oMLX 引擎实现流式；其他 Supervisor 引擎返回 400。
-6. **开流后上游中途失败**：读块出错、块间超时，或上游结束时还没有发出 `data: [DONE]`，iDoris 先补发一帧 `data: {"error":{"type":"upstream_stream_aborted","message":"..."}}`，再结束流，不发 `[DONE]`。`message` 是固定的简短原因，不回显上游内容。调用方应把「没有收到 `[DONE]`」或「收到 error 帧」都当作失败处理。
-7. **审计**：流结束时写 `completed` 事件，只有见到 `[DONE]` 才记成功；不记录 token 数。
+6. **开流后上游中途失败**：读块出错、块间超时，或上游结束时还没有发出 `data: [DONE]`，iDoris 先补发一个空行，再补发一帧 `data: {"error":{"type":"upstream_stream_aborted","message":"..."}}`，然后结束流（先补空行，是为了上游断在半个事件中间时，这一帧仍能单独解析），不发 `[DONE]`。`message` 是固定的简短原因，不回显上游内容。调用方应把「没有收到 `[DONE]`」或「收到 error 帧」都当作失败处理。
+7. **审计**：流结束时写 `completed` 事件，只有见到 `[DONE]` 才记成功。已知限制：流式调用的用量记录不含 token 数（tokens_in/out 为空，费用记 0）；付费候选不支持流式，所以不会少计费，但用量统计会缺这部分。
 
 ## 3. 拟议 v0.3.1 local_only 数据面切片（待联合验收）
 

@@ -68,7 +68,10 @@ where
 /// The fixed frame appended when an upstream SSE stream ends (error or EOF)
 /// without a complete `data: [DONE]` event. The message is a constant short
 /// reason; upstream error content is never echoed (wire contract 1.4.0).
-pub(crate) const UPSTREAM_STREAM_ABORTED_FRAME: &[u8] = b"data: {\"error\":{\"type\":\"upstream_stream_aborted\",\"message\":\"upstream stream ended without its terminal event\"}}\n\n";
+/// It starts with a blank line so that, if the upstream was cut off in the
+/// middle of an event, the partial line is terminated and this frame still
+/// parses as its own event.
+pub(crate) const UPSTREAM_STREAM_ABORTED_FRAME: &[u8] = b"\n\ndata: {\"error\":{\"type\":\"upstream_stream_aborted\",\"message\":\"upstream stream ended without its terminal event\"}}\n\n";
 
 /// Pass `inner`'s bytes through unchanged while watching for a complete
 /// `data: [DONE]` event. If the stream ends — one `Err`, or a clean EOF —

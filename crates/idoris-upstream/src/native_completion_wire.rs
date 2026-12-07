@@ -55,12 +55,13 @@ pub fn response(raw: Value) -> Result<ChatResponse, BackendError> {
         }
         // A completion the engine finished without any visible text — for example `max_tokens: 1` spent on a
         // special or thinking token, so oMLX answers `finish_reason: "length"` and a message with only `role` —
-        // is a valid, empty completion, not an upstream fault.
+        // is a valid, empty completion, not an upstream fault. Only the normal finishes count: an empty message
+        // ending in `error`, `abort`, `content_filter` or anything else is still an upstream fault.
         None | Some(Value::Null)
             if raw
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
-                .is_some_and(|reason| !reason.is_empty()) =>
+                .is_some_and(|reason| matches!(reason, "length" | "stop")) =>
         {
             String::new()
         }
@@ -101,11 +102,14 @@ mod tests {
     }
 
     #[test]
-    fn a_message_without_content_or_finish_reason_is_still_an_upstream_error() {
+    fn an_empty_message_without_a_normal_finish_is_still_an_upstream_error() {
         for raw in [
             json!({"model": "m", "choices": [{"message": {"role": "assistant"}}]}),
             json!({"model": "m", "choices": [{"message": {"role": "assistant"}, "finish_reason": ""}]}),
             json!({"model": "m", "choices": [{"message": {"role": "assistant"}, "finish_reason": null}]}),
+            json!({"model": "m", "choices": [{"message": {"role": "assistant"}, "finish_reason": "error"}]}),
+            json!({"model": "m", "choices": [{"message": {"role": "assistant"}, "finish_reason": "abort"}]}),
+            json!({"model": "m", "choices": [{"message": {"role": "assistant"}, "finish_reason": "content_filter"}]}),
             json!({"model": "m", "choices": [{"message": {"content": 7}, "finish_reason": "stop"}]}),
         ] {
             let error = response(raw).unwrap_err();
