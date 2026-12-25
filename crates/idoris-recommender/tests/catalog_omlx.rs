@@ -16,7 +16,7 @@ fn entry(extra: &str) -> serde_yaml::Value {
 }
 
 #[test]
-fn real_catalog_binds_the_three_tier_models_to_chat() {
+fn real_catalog_binds_the_four_tier_models_to_chat() {
     let bindings = load_omlx_bindings(real_catalog()).unwrap();
     let pairs: Vec<_> = bindings
         .iter()
@@ -26,6 +26,11 @@ fn real_catalog_binds_the_three_tier_models_to_chat() {
         pairs,
         [
             ("Qwen3-8B-4bit", "qwen3-8b", Some(ModelKind::Chat)),
+            (
+                "MiniCPM5-15B-A2.5B-MLX-4bit",
+                "minicpm5-15b-a2.5b",
+                Some(ModelKind::Chat)
+            ),
             (
                 "Qwen3.6-35B-A3B-OptiQ-4bit",
                 "qwen3.6-35b-a3b",
@@ -38,9 +43,16 @@ fn real_catalog_binds_the_three_tier_models_to_chat() {
             ),
         ]
     );
-    // 新字段只加不改：目录条数、顺序与已有字段不变。
+    // 新字段只加不改：已有条目顺序与字段不变；2026-12-25 新增 minicpm5-15b-a2.5b 一条（15 → 16）。
     let catalog = load_catalog(real_catalog()).unwrap();
-    assert_eq!(catalog.catalog.len(), 15);
+    assert_eq!(catalog.catalog.len(), 16);
+    // 它只供 §2.9 chat 推荐使用，不进角色路由与常驻自动推荐。
+    let minicpm = catalog
+        .catalog
+        .iter()
+        .find(|model| model.id == "minicpm5-15b-a2.5b")
+        .unwrap();
+    assert!(minicpm.roles.is_empty());
 }
 
 #[test]

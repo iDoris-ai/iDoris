@@ -436,7 +436,9 @@ idoris setup upstream --kind openai_compat --endpoint <loopback-url> --out-dir <
 
 **分工**：iDoris 负责「这台机器的 chat 用哪个模型」——档位表、量化选择、是否已安装、内存是否放得下、下载与加载。Agent24 负责首次启动时调用、把用户的选择保存为默认 chat 模型、Settings 的模型选择器，以及 iDoris 未安装时回落到 `Qwen3-8B-4bit`。
 
-**档位表（owner 2026-11-15 拍板，按物理内存）**
+> **§2.9 修订（owner 2026-12-25 拍板，不改 wire）**：48 GiB 及以上两档的默认推荐由 `Qwen3.8-27B-OptiQ-4bit` 改为 `MiniCPM5-15B-A2.5B-MLX-4bit`（MiniCPM5-15B-A2.5B，MoE，总参数 15B、每 token 激活 2.5B，Apache-2.0）；27B 改列为这两档的第一个备选。响应的字段、类型、`reason` 代码都不变，变的只是 `model_id`、`alternatives` 的取值与回落顺序。**Agent24 需知悉**：48 GiB 以上的机器首次启动拿到的推荐会变成 15B，不要把 27B 写死为这两档的期望值。**加载要求**：oMLX 0.8.6 正式版及以上才能加载 `minicpm5_moe`（0.8.6rc1 打包的 mlx-vlm 0.8.1 不支持）；oMLX 版本过低时加载会失败，按 §2.8 的错误处理。2026-11-15 的原档位见下表后的原话，保留作历史。
+
+**档位表（owner 2026-11-15 拍板，按物理内存；48 GiB 及以上两档 owner 2026-12-25 修订）**
 
 档位按 `host.ram_bytes`（物理内存字节数）落在哪个左闭右开区间判断，单位是 GiB（1 GiB = 1073741824 字节；Apple 标称的「16GB」就是 16 GiB）。模型体积与内存估算（`size_bytes`、`est_memory_bytes`）用十进制字节。每台机器恰好落在一行：
 
@@ -444,16 +446,18 @@ idoris setup upstream --kind openai_compat --endpoint <loopback-url> --out-dir <
 |---|---|---|---|
 | [0, 16 GiB) | `Qwen3-8B-4bit`，**仅当它放得下**；放不下则 `model_id: null` | 无 | `tier_below_16gib` |
 | [16 GiB, 48 GiB) | `Qwen3-8B-4bit` | 无 | `tier_16_48gib` |
-| [48 GiB, 64 GiB) | `Qwen3.8-27B-OptiQ-4bit` | `Qwen3-8B-4bit` | `tier_48_64gib` |
-| [64 GiB, ∞) | `Qwen3.8-27B-OptiQ-4bit` | `Qwen3.6-35B-A3B-OptiQ-4bit`、`Qwen3-8B-4bit` | `tier_64gib_plus` |
+| [48 GiB, 64 GiB) | `MiniCPM5-15B-A2.5B-MLX-4bit` | `Qwen3.8-27B-OptiQ-4bit`、`Qwen3-8B-4bit` | `tier_48_64gib` |
+| [64 GiB, ∞) | `MiniCPM5-15B-A2.5B-MLX-4bit` | `Qwen3.8-27B-OptiQ-4bit`、`Qwen3.6-35B-A3B-OptiQ-4bit`、`Qwen3-8B-4bit` | `tier_64gib_plus` |
 
-（owner 原话「≤8GB 不推荐本地 chat；16/24/32GB → 8B；48GB+ → 27B；64GB+ 可选 35B-A3B」。8 GiB 机器在第一行按放不下返回 `null`；18 / 36 GiB 等落在第二行。）
+（owner 2026-11-15 原话「≤8GB 不推荐本地 chat；16/24/32GB → 8B；48GB+ → 27B；64GB+ 可选 35B-A3B」，保留作历史；其中「48GB+ → 27B」已由 owner 2026-12-25 改为 48 GiB 及以上默认 MiniCPM5-15B，27B 与 35B-A3B 改作备选。8 GiB 机器在第一行按放不下返回 `null`；18 / 36 GiB 等落在第二行。）
 
 档位按真实物理 RAM 判断（与 §2.4 的 min_ram 门一致）。「放得下」（`fits`）另按 iDoris 的内存公式判断：设置了 `IDORIS_ALLOCATED_BUDGET_BYTES` 时按该额度**扣掉 1 GB 余量**之后的值（估算内存不超过「额度减 1 GB」；与加载准入同一个余量，勘误十一），否则按 iDoris 自探的可用 GPU 内存（不扣余量）。
 
-**回落规则**：档位推荐的模型放不下时，按 `Qwen3.6-35B-A3B-OptiQ-4bit` → `Qwen3.8-27B-OptiQ-4bit` → `Qwen3-8B-4bit` 的顺序，从档位推荐的下一个起找第一个放得下的作为 `model_id`，此时 `reason` 为 `fallback_does_not_fit`；一个都放不下时 `model_id: null`，`reason` 为 `insufficient_memory`。`alternatives` 只列档位表里该行的备选，每项各自带 `fits`。
+**回落规则**：档位推荐的模型放不下时，按 `Qwen3.6-35B-A3B-OptiQ-4bit` → `Qwen3.8-27B-OptiQ-4bit` → `MiniCPM5-15B-A2.5B-MLX-4bit` → `Qwen3-8B-4bit` 的顺序（2026-12-25 插入 15B），从档位推荐的下一个起找第一个放得下的作为 `model_id`，此时 `reason` 为 `fallback_does_not_fit`；一个都放不下时 `model_id: null`，`reason` 为 `insufficient_memory`。`alternatives` 只列档位表里该行的备选，每项各自带 `fits`。
 
 内存依据（实测，2026-11-15）：`Qwen3.8-27B-OptiQ-4bit` 权重 20.68 GB，加 8k 上下文 KV（全注意力上界约 2.1 GB）与约 1 GB 开销，约 23.8 GB；24 GiB 机器可用约 15.8–16.8 GB，32 GiB 约 21.1–22.4 GB，均放不下。
+
+内存依据（实测，2026-12-25）：`MiniCPM5-15B-A2.5B-MLX-4bit` 目录文件合计 9_230_961_857 字节，估算按 9.231 GB 计（取到兆字节、向上取整）；28 层、2 个 KV head、head_dim 128，8k 上下文 fp16 KV 上界约 0.235 GB，加约 1 GB 开销，估算约 10.47 GB（`est_memory_bytes` 10465881024），因此 15B 放得下的额度必然放得下 8B，放不下时回落直接到 8B。用上游 mlx-vlm 0.8.6 实测（非 oMLX 托管）：短提示峰值内存 9.4 GB，生成约 87 tok/s。
 
 **`GET /v1/recommendation?role=chat`**（只读，需要数据 key，与 `/v1/models` 同级鉴权）
 
@@ -796,7 +800,7 @@ Content-Type: application/json
 
 - 错误沿用聊天的信封与代码（§2.5、§2.8）：400 `invalid_json`、`unsupported_field`；401；403；404 `model_not_found`；503 `headroom_confirmation_required`（界面询问用户，确认后带 `X-iDoris-Headroom-Breach: confirmed` 重发）；503 `local_only_unavailable` 且 `reason_code:"supervisor_busy"`（有限退避后重试）；503 `local_only_unavailable` 的其他原因（终态，例如超过整个额度）；402 `budget_exceeded`（`SpendGate::All` 下余额不足，与聊天同一个 402，见勘误八（9））；**新增** 504 `warmup_timeout`（超过 `timeout_ms`，加载可能仍在引擎里继续，不等于失败；`error.type` 与 `error.reason_code` 都是 `warmup_timeout`，写法同 §2.8）；**新增** 429 `warmup_in_flight_limited`（resident 预热：这把数据 key 自己发起的在途请求、全部 key 合计的在途领头请求、或这个在途请求上的并入者已到上限，见勘误八（5）；带 `Retry-After: 10`；写法同上，只增不改）。200 的回答里，并入了别人请求的预热多一个 `"coalesced": true`（勘误八（5），只增）。
 - 副作用：不进用量与预算记录（本地免费；`SpendGate::All` 下仍要过预算的一次不插入预留行的准入检查，见勘误八（9））；配置了事件存储时写一条 `warmup` 审计事件；幂等；同一模型的并发预热：生命周期卡由 Supervisor 现有的「同 id、同策略」合并处理，resident 卡由代理上的合并表合并成一个请求（勘误八（5））。
-- **实现前提**（不是 wire 字段）：把 oMLX 的 load 调用超时从一般管理调用超时里分离出来。现在 load 与其他管理调用共用 `call_timeout`（默认 10 秒），Supervisor 对 load 另包一层 30 秒；超时按「结果未知」处理，并留下 `load.pending` 围栏。需要新增独立的 `load_timeout`，缺省 180 秒、可配置，只作用于 load 这一次调用，其他管理调用不变；否则冷加载大模型会被当作结果未知，首次启动预热反而让 iDoris 不可用。Qwen3-8B 冷加载实测 3.8 秒（`spike/u0/U0-LOG.md`），§2.9 档位表在 48 GiB 以上推荐的 27B 冷加载时间未实测。
+- **实现前提**（不是 wire 字段）：把 oMLX 的 load 调用超时从一般管理调用超时里分离出来。现在 load 与其他管理调用共用 `call_timeout`（默认 10 秒），Supervisor 对 load 另包一层 30 秒；超时按「结果未知」处理，并留下 `load.pending` 围栏。需要新增独立的 `load_timeout`，缺省 180 秒、可配置，只作用于 load 这一次调用，其他管理调用不变；否则冷加载大模型会被当作结果未知，首次启动预热反而让 iDoris 不可用。Qwen3-8B 冷加载实测 3.8 秒（`spike/u0/U0-LOG.md`），§2.9 档位表在 48 GiB 以上推荐的 `MiniCPM5-15B-A2.5B-MLX-4bit`（2026-12-25 起取代 27B）用上游 mlx-vlm 0.8.6 实测冷加载 4.4 秒（非 oMLX 托管下测得，经 oMLX load 的时间未实测）；27B 改为备选，冷加载时间仍未实测。
 - **实现回填**（修订 1.6 勘误八，文档头）：上面各条的实现口径：请求校验的 `reason_code`、能力的确定（含 `idoris/rerank` 只在 resident 卡上被拒绝）、resident 最小请求的确切形状与上游回答的翻译、`already_loaded` 与 `load_ms` 的含义、`timeout_ms` 与引擎加载超时的关系（`timeout_ms` 与客户端断开不取消、不留围栏，引擎侧的超时或 panic 保持既有的围栏保护）、resident 最小请求自己的 180 秒期限、同一模型的并发预热合并与几道在途上限（每把 key、全局、并入者；429 `warmup_in_flight_limited`，带 `Retry-After`）、并入的预热在回答里的 `coalesced` 标记、并入者先过自己的鉴权与本机候选与预算、候选只限本机的卡（远程、局域网、端点指向别处的卡都不是候选，发请求前再复核）、取消时的审计、`SpendGate::All` 下预热也过预算的、不插入预留行的准入检查（402）、`load_timeout` 管整个加载（含钉住与状态核对）及其取值与环境变量 `IDORIS_LOAD_TIMEOUT_S`。
 
 #### 2.11.3 `/v1/embeddings`：`idoris/embed` 与 key 范围

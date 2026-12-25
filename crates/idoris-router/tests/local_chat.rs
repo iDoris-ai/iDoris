@@ -151,7 +151,22 @@ async fn recommendation_follows_allocated_budget_and_reports_it() {
     assert_eq!(body["reason"], "fallback_does_not_fit");
     assert_eq!(body["installed"], false);
     assert_eq!(body["host"]["allocated_budget_bytes"], 10_000_000_000u64);
-    assert_eq!(body["alternatives"].as_array().unwrap().len(), 2);
+    // 64 GiB 档（owner 2026-12-25）：推荐 MiniCPM5-15B，备选 27B / 35B-A3B / 8B。10 GB 额度扣 1 GB 余量
+    // 剩 9 GB，15B（约 10.47 GB）放不下，回落到 8B。
+    let alternatives: Vec<_> = body["alternatives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|alt| alt["model_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        alternatives,
+        [
+            "Qwen3.8-27B-OptiQ-4bit",
+            "Qwen3.6-35B-A3B-OptiQ-4bit",
+            "Qwen3-8B-4bit"
+        ]
+    );
 }
 
 #[tokio::test]

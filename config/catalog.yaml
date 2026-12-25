@@ -190,6 +190,23 @@ catalog:
   min_ram_gb: 12
   note: "U0 spike 基线（Ornith-9B 替身）：4bit ≈4.48GB、KV 9.00MiB/64token（36/8/128）"
 
+# MiniCPM5-15B-A2.5B：接口规范 §2.9 本机 chat 推荐在 48 GiB 及以上两档的默认（owner 2026-12-25）。
+# roles: [] —— 只供 §2.9 chat 推荐 / 本地模型列表使用，不进角色路由与常驻自动推荐（那是另一套推荐器，
+# 本次不改；加入角色需要另行拍板）。
+- id: minicpm5-15b-a2.5b
+  family: minicpm
+  omlx_id: MiniCPM5-15B-A2.5B-MLX-4bit
+  kind: chat
+  params_total_b: 15
+  params_active_b: 2.5
+  arch: {n_layers: 28, n_kv_heads: 2, head_dim: 128}
+  context: 524288
+  roles: []
+  quant_options: [{label: mlx_4bit, weights_gb: 9.231, quality: 0.98}]
+  license: Apache-2.0
+  min_ram_gb: 16
+  note: "MoE 160 路由专家激活 16 + 1 共享；2026-12-25 本机实测 oMLX 目录 9_230_961_857 字节；加载需 oMLX ≥0.8.6 正式版"
+
 # ---------- Tier X · 本地深度（deep / 按需） ----------
 - id: agents-a1-35b
   family: agents

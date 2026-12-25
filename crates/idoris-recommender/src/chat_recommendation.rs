@@ -8,6 +8,8 @@
 //!   权重体积：8B 4.62 GB、27B 20.68 GB、35B-A3B 24.694 GB，三个值都是 2026-11-20 在本机实测的 oMLX 目录大小
 //!   （8B 4_623_791_053、27B 20_681_935_545、35B-A3B 24_693_954_499 字节），取到兆字节精度；35B-A3B 向上取整
 //!   （偏保守）。目录估算（35B 曾为 22.13 GB）少算约 2.5 GB，故改用实测值，未安装时 `size_bytes` 也是预计下载体积。
+//!   MiniCPM5-15B-A2.5B 9.231 GB：2026-12-25 本机实测 oMLX 目录 9_230_961_857 字节，取到兆字节、向上取整（偏保守）；
+//!   48 GiB 及以上两档的默认推荐（owner 2026-12-25 拍板），加载要求 oMLX ≥ 0.8.6 正式版。
 //! - `fits` = 估算内存不超过预算，且真实物理 RAM 不低于目录里的 `min_ram_gb`（§2.4 的 min_ram 门）。
 //!   预算：设置了额度时，额度要**先扣 1 GB 余量**（[`HEADROOM_BYTES`]，与加载准入同一个常量：估算落在
 //!   (额度 − 1 GB, 额度] 的模型加载时会 503 `headroom_confirmation_required`，不能报 `fits: true`）；
@@ -38,9 +40,10 @@ pub const ESTIMATE_KV_QUANT: KvQuant = KvQuant::Fp16;
 pub const MODEL_8B: &str = "Qwen3-8B-4bit";
 pub const MODEL_27B: &str = "Qwen3.8-27B-OptiQ-4bit";
 pub const MODEL_35B: &str = "Qwen3.6-35B-A3B-OptiQ-4bit";
+pub const MODEL_15B: &str = "MiniCPM5-15B-A2.5B-MLX-4bit";
 
 /// 回落顺序（§2.9）：从档位推荐的下一个起找第一个放得下的。
-pub const FALLBACK_ORDER: [&str; 3] = [MODEL_35B, MODEL_27B, MODEL_8B];
+pub const FALLBACK_ORDER: [&str; 4] = [MODEL_35B, MODEL_27B, MODEL_15B, MODEL_8B];
 
 pub const REASON_TIER_BELOW_16: &str = "tier_below_16gib";
 pub const REASON_TIER_16_48: &str = "tier_16_48gib";
@@ -76,15 +79,15 @@ const TIERS: [Tier; 4] = [
     Tier {
         from_gib: 48,
         to_gib: Some(64),
-        primary: MODEL_27B,
-        alternatives: &[MODEL_8B],
+        primary: MODEL_15B,
+        alternatives: &[MODEL_27B, MODEL_8B],
         reason: REASON_TIER_48_64,
     },
     Tier {
         from_gib: 64,
         to_gib: None,
-        primary: MODEL_27B,
-        alternatives: &[MODEL_35B, MODEL_8B],
+        primary: MODEL_15B,
+        alternatives: &[MODEL_27B, MODEL_35B, MODEL_8B],
         reason: REASON_TIER_64_PLUS,
     },
 ];
@@ -95,6 +98,7 @@ fn known_size_bytes(omlx_id: &str) -> Option<u64> {
         MODEL_8B => Some(4_620_000_000),
         MODEL_27B => Some(20_680_000_000),
         MODEL_35B => Some(24_694_000_000),
+        MODEL_15B => Some(9_231_000_000),
         _ => None,
     }
 }
