@@ -29,7 +29,7 @@ fn real_catalog() -> std::path::PathBuf {
 fn loads_real_catalog_and_excluded_entries_from_explicit_path() {
     let catalog = load_catalog(real_catalog()).unwrap();
     assert_eq!(catalog.version, 1.0);
-    assert_eq!(catalog.catalog.len(), 15);
+    assert_eq!(catalog.catalog.len(), 16);
     assert_eq!(catalog.catalog[0].id, "minicpm5-2b");
     let excluded = catalog.excluded.unwrap();
     assert_eq!(excluded.len(), 8);

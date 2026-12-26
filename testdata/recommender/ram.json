@@ -26,6 +26,7 @@
           "ornith-1.5-9b",
           "gemma-4-12b-it",
           "qwen3-8b",
+          "minicpm5-15b-a2.5b",
           "agents-a1-35b",
           "qwen3.6-35b-a3b",
           "qwen3.8-27b",

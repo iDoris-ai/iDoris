@@ -6,8 +6,9 @@ use idoris_recommender::catalog::{
     Catalog, ModelKind, OmlxBinding, load_catalog, load_omlx_bindings,
 };
 use idoris_recommender::chat_recommendation::{
-    ChatRecommendation, FALLBACK_ORDER, GIB, HEADROOM_BYTES, MODEL_8B, MODEL_27B, MODEL_35B,
-    RecommendError, RecommendInput, probed_gpu_available_bytes, recommend_chat,
+    ChatRecommendation, FALLBACK_ORDER, GIB, HEADROOM_BYTES, MODEL_8B, MODEL_15B, MODEL_27B,
+    MODEL_35B, RecommendError, RecommendInput, RecommendationAlternative,
+    probed_gpu_available_bytes, recommend_chat,
 };
 use idoris_recommender::local_models::LocalModel;
 
@@ -47,6 +48,17 @@ fn run(
     .unwrap()
 }
 
+fn alt<'a>(rec: &'a ChatRecommendation, model_id: &str) -> &'a RecommendationAlternative {
+    rec.alternatives
+        .iter()
+        .find(|alt| alt.model_id == model_id)
+        .unwrap()
+}
+
+fn alt_est(rec: &ChatRecommendation, model_id: &str) -> u64 {
+    alt(rec, model_id).est_memory_bytes.unwrap()
+}
+
 fn alt_ids(rec: &ChatRecommendation) -> Vec<&str> {
     rec.alternatives
         .iter()
@@ -62,13 +74,18 @@ fn tier_boundaries_are_left_closed_right_open_in_gib() {
         (16 * GIB - 1, MODEL_8B, "tier_below_16gib", &[]),
         (16 * GIB, MODEL_8B, "tier_16_48gib", &[]),
         (48 * GIB - 1, MODEL_8B, "tier_16_48gib", &[]),
-        (48 * GIB, MODEL_27B, "tier_48_64gib", &[MODEL_8B]),
-        (64 * GIB - 1, MODEL_27B, "tier_48_64gib", &[MODEL_8B]),
+        (48 * GIB, MODEL_15B, "tier_48_64gib", &[MODEL_27B, MODEL_8B]),
+        (
+            64 * GIB - 1,
+            MODEL_15B,
+            "tier_48_64gib",
+            &[MODEL_27B, MODEL_8B],
+        ),
         (
             64 * GIB,
-            MODEL_27B,
+            MODEL_15B,
             "tier_64gib_plus",
-            &[MODEL_35B, MODEL_8B],
+            &[MODEL_27B, MODEL_35B, MODEL_8B],
         ),
     ];
     for (ram, model, reason, alternatives) in cases {
@@ -113,68 +130,100 @@ fn physical_ram_below_the_catalog_min_ram_gate_blocks_even_when_memory_would_fit
 #[test]
 fn fallback_skips_models_at_or_above_the_tier_pick_and_takes_the_first_that_fits() {
     let fx = fixture();
-    let est_27b = run(&fx, 64 * GIB, None, &[]).est_memory_bytes.unwrap();
-    // 额度恰好等于「27B 的估算加 1 GB 余量」：放得下，不回落；少 1 字节：回落。
-    let at = run(&fx, 64 * GIB, Some(est_27b + HEADROOM_BYTES), &[]);
-    assert_eq!(at.model_id.as_deref(), Some(MODEL_27B));
+    let est_15b = run(&fx, 64 * GIB, None, &[]).est_memory_bytes.unwrap();
+    // 额度恰好等于「15B 的估算加 1 GB 余量」：放得下，不回落；少 1 字节：回落。
+    let at = run(&fx, 64 * GIB, Some(est_15b + HEADROOM_BYTES), &[]);
+    assert_eq!(at.model_id.as_deref(), Some(MODEL_15B));
     assert_eq!(at.reason, "tier_64gib_plus");
     assert_eq!(
         at.host.allocated_budget_bytes,
-        Some(est_27b + HEADROOM_BYTES),
+        Some(est_15b + HEADROOM_BYTES),
         "host 回显的是调用方给的额度本身，不是扣过余量的值"
     );
 
-    // 35B-A3B 现在按实测 24.694 GB 估算，估算内存比 27B 大：任何装得下 35B 的额度也装得下 27B，
-    // 原先「额度落在两者之间」的构造不再存在。原意图（回落只从档位推荐的下一个往后找，不倒回选更靠前的
-    // 模型）改用两个等价性质钉住：
-    // (a) 额度远大于 35B 的估算时，35B 单看放得下，推荐仍是 27B，不会因为更靠前就被选中；
-    // (b) 额度少 1 字节装不下 27B 时，回落到 8B，35B 因为更大而 fits=false，且不会被回落选中。
-    let est_35b = at
-        .alternatives
-        .iter()
-        .find(|alt| alt.model_id == MODEL_35B)
-        .unwrap()
-        .est_memory_bytes
-        .unwrap();
-    assert!(est_35b > est_27b);
+    // 回落只从档位推荐的下一个往后找，不倒回选更靠前的模型。27B 与 35B-A3B 都比 15B 大
+    // （FALLBACK_ORDER 里排在 15B 前面），用两个性质钉住：
+    // (a) 额度远大于 35B 的估算时，27B/35B 单看都放得下，推荐仍是 15B，不会因为更靠前就被选中；
+    // (b) 额度少 1 字节装不下 15B 时，回落到 8B，27B/35B 因为更大而 fits=false，且不会被回落选中。
+    let est_27b = alt_est(&at, MODEL_27B);
+    let est_35b = alt_est(&at, MODEL_35B);
+    assert!(est_15b < est_27b && est_27b < est_35b);
     let roomy = run(&fx, 64 * GIB, Some(est_35b + HEADROOM_BYTES), &[]);
-    assert_eq!(roomy.model_id.as_deref(), Some(MODEL_27B));
+    assert_eq!(roomy.model_id.as_deref(), Some(MODEL_15B));
     assert_eq!(roomy.reason, "tier_64gib_plus");
-    let roomy_35 = roomy
-        .alternatives
-        .iter()
-        .find(|alt| alt.model_id == MODEL_35B)
-        .unwrap();
-    assert!(roomy_35.fits, "35B 自己放得下，只是档位推荐不是它");
+    assert!(
+        alt(&roomy, MODEL_35B).fits,
+        "35B 自己放得下，只是档位推荐不是它"
+    );
+    assert!(
+        alt(&roomy, MODEL_27B).fits,
+        "27B 自己放得下，只是档位推荐不是它"
+    );
 
-    let between = run(&fx, 64 * GIB, Some(est_27b + HEADROOM_BYTES - 1), &[]);
-    assert_eq!(between.model_id.as_deref(), Some(MODEL_8B));
-    assert_eq!(between.reason, "fallback_does_not_fit");
-    assert!(between.fits);
-    let alt_35 = between
-        .alternatives
-        .iter()
-        .find(|alt| alt.model_id == MODEL_35B)
-        .unwrap();
-    assert!(!alt_35.fits, "35B 比 27B 大，27B 放不下时它也放不下");
+    for ram in [48 * GIB, 64 * GIB] {
+        let between = run(&fx, ram, Some(est_15b + HEADROOM_BYTES - 1), &[]);
+        assert_eq!(between.model_id.as_deref(), Some(MODEL_8B), "ram={ram}");
+        assert_eq!(between.reason, "fallback_does_not_fit", "ram={ram}");
+        assert!(between.fits);
+        assert!(
+            !alt(&between, MODEL_27B).fits,
+            "27B 比 15B 大，15B 放不下时它也放不下"
+        );
+        assert!(alt(&between, MODEL_8B).fits);
+        if ram >= 64 * GIB {
+            assert!(!alt(&between, MODEL_35B).fits, "35B 比 15B 大");
+        }
+    }
 
-    assert_eq!(FALLBACK_ORDER, [MODEL_35B, MODEL_27B, MODEL_8B]);
+    assert_eq!(FALLBACK_ORDER, [MODEL_35B, MODEL_27B, MODEL_15B, MODEL_8B]);
 }
 
 #[test]
 fn a_budget_that_only_fits_27b_does_not_fit_35b_by_measured_weights() {
     let fx = fixture();
-    let est_27b = run(&fx, 64 * GIB, None, &[]).est_memory_bytes.unwrap();
+    let est_27b = alt_est(&run(&fx, 64 * GIB, None, &[]), MODEL_27B);
     let rec = run(&fx, 64 * GIB, Some(est_27b + HEADROOM_BYTES), &[]);
-    assert_eq!(rec.model_id.as_deref(), Some(MODEL_27B));
-    let alt_35b = rec
-        .alternatives
-        .iter()
-        .find(|alt| alt.model_id == MODEL_35B)
-        .unwrap();
+    assert_eq!(rec.model_id.as_deref(), Some(MODEL_15B));
+    assert!(alt(&rec, MODEL_27B).fits);
+    let alt_35b = alt(&rec, MODEL_35B);
     // 旧估算（目录最小量化 22.13 GB）会得到 true，是不安全的乐观方向。
     assert!(!alt_35b.fits);
     assert!(alt_35b.est_memory_bytes.unwrap() > est_27b);
+}
+
+#[test]
+fn sixty_four_gib_with_an_ample_budget_recommends_15b_then_27b_35b_8b() {
+    let fx = fixture();
+    let rec = run(&fx, 64 * GIB, Some(64_000_000_000), &[]);
+    assert_eq!(rec.model_id.as_deref(), Some(MODEL_15B));
+    assert_eq!(rec.reason, "tier_64gib_plus");
+    assert!(rec.fits);
+    assert_eq!(alt_ids(&rec), [MODEL_27B, MODEL_35B, MODEL_8B]);
+    assert!(rec.alternatives.iter().all(|alt| alt.fits));
+    // 48 GiB 档：备选是 27B、8B（35B-A3B 的 min_ram_gb = 48，但它不在这一档的备选里）。
+    let rec = run(&fx, 48 * GIB, Some(48_000_000_000), &[]);
+    assert_eq!(rec.model_id.as_deref(), Some(MODEL_15B));
+    assert_eq!(rec.reason, "tier_48_64gib");
+    assert_eq!(alt_ids(&rec), [MODEL_27B, MODEL_8B]);
+}
+
+#[test]
+fn est_memory_of_15b_follows_the_footprint_formula() {
+    let fx = fixture();
+    // footprint = 权重 + 8k 上下文 fp16 KV 上界 + 1 GB 开销（十进制 GB）：
+    //   权重 = 9_231_000_000（实测 9_230_961_857 取到兆字节向上取整）
+    //   KV   = 2 × 28 层 × 2 KV head × 128 head_dim × 8192 ctx × 2 字节 = 234_881_024
+    //   开销 = 1_000_000_000
+    //   合计 = 10_465_881_024
+    let rec = run(&fx, 64 * GIB, None, &[]);
+    assert_eq!(rec.model_id.as_deref(), Some(MODEL_15B));
+    assert_eq!(rec.est_memory_bytes, Some(10_465_881_024));
+    // 48 GiB 的自探可用 GPU 内存远够；16–48 GiB 档不推荐它（档位只看 RAM）。
+    assert!(probed_gpu_available_bytes(48 * GIB) >= 10_465_881_024);
+    assert_eq!(
+        run(&fx, 32 * GIB, None, &[]).model_id.as_deref(),
+        Some(MODEL_8B)
+    );
 }
 
 #[test]
@@ -196,7 +245,7 @@ fn nothing_fits_gives_null_and_insufficient_memory() {
 #[test]
 fn allocation_overrides_probed_gpu_memory_in_both_directions() {
     let fx = fixture();
-    // 没有额度：按自探的可用 GPU 内存。把它压到 10 GB，27B 放不下，回落 8B。
+    // 没有额度：按自探的可用 GPU 内存。把它压到 10 GB，15B（约 10.47 GB）放不下，回落 8B。
     let rec = recommend_chat(&RecommendInput {
         ram_bytes: 64 * GIB,
         allocated_budget_bytes: None,
@@ -218,14 +267,14 @@ fn allocation_overrides_probed_gpu_memory_in_both_directions() {
         bindings: &fx.bindings,
     })
     .unwrap();
-    assert_eq!(rec.model_id.as_deref(), Some(MODEL_27B));
+    assert_eq!(rec.model_id.as_deref(), Some(MODEL_15B));
     assert_eq!(rec.reason, "tier_64gib_plus");
 }
 
 #[test]
 fn spec_memory_evidence_27b_does_not_fit_24_or_32_gib_but_fits_48() {
     let fx = fixture();
-    let est = run(&fx, 64 * GIB, None, &[]).est_memory_bytes.unwrap();
+    let est = alt_est(&run(&fx, 64 * GIB, None, &[]), MODEL_27B);
     // 规范：27B「约 23.8 GB」。
     assert!((23_800_000_000..23_900_000_000).contains(&est), "est={est}");
     assert!(probed_gpu_available_bytes(24 * GIB) < est);
@@ -246,15 +295,19 @@ fn installed_and_size_come_from_the_local_scan_else_known_download_size() {
         catalog_id: Some("qwen3-8b".into()),
     }];
     let rec = run(&fx, 64 * GIB, None, &installed);
-    // 档位推荐 27B 未安装：预计下载体积。
+    // 档位推荐 15B 未安装：预计下载体积（2026-12-25 本机实测值）。
     assert!(!rec.installed);
-    assert_eq!(rec.size_bytes, Some(20_680_000_000));
-    let alt_8b = &rec.alternatives[1];
+    assert_eq!(rec.size_bytes, Some(9_231_000_000));
+    let alt_27b = &rec.alternatives[0];
+    assert_eq!(alt_27b.model_id, MODEL_27B);
+    assert!(!alt_27b.installed);
+    assert_eq!(alt_27b.size_bytes, Some(20_680_000_000));
+    let alt_8b = &rec.alternatives[2];
     assert_eq!(alt_8b.model_id, MODEL_8B);
     assert!(alt_8b.installed);
     assert_eq!(alt_8b.size_bytes, Some(4_700_000_001));
     // 35B 未安装：预计下载体积取 2026-11-20 本机实测值，不再是 null。
-    let alt_35b = &rec.alternatives[0];
+    let alt_35b = &rec.alternatives[1];
     assert_eq!(alt_35b.model_id, MODEL_35B);
     assert_eq!(alt_35b.size_bytes, Some(24_694_000_000));
     assert!(alt_35b.est_memory_bytes.is_some());
@@ -374,7 +427,7 @@ fn every_reason_code_and_model_name_in_the_code_appears_verbatim_in_the_spec() {
     ] {
         assert!(section.contains(&format!("`{code}`")), "{code}");
     }
-    for model in [MODEL_8B, MODEL_27B, MODEL_35B] {
+    for model in [MODEL_8B, MODEL_15B, MODEL_27B, MODEL_35B] {
         assert!(section.contains(&format!("`{model}`")), "{model}");
     }
     let fx = fixture();
@@ -397,17 +450,17 @@ fn every_reason_code_and_model_name_in_the_code_appears_verbatim_in_the_spec() {
 fn an_allocated_budget_leaves_the_one_gb_headroom_out_of_fits() {
     let fx = fixture();
     assert_eq!(HEADROOM_BYTES, 1_000_000_000);
-    let est_27b = run(&fx, 64 * GIB, None, &[]).est_memory_bytes.unwrap();
+    let est_15b = run(&fx, 64 * GIB, None, &[]).est_memory_bytes.unwrap();
     // 额度恰好等于估算：旧行为 fits=true，现在装不下（只剩 0 余量），回落到 8B。
-    let at_est = run(&fx, 64 * GIB, Some(est_27b), &[]);
+    let at_est = run(&fx, 64 * GIB, Some(est_15b), &[]);
     assert_eq!(at_est.model_id.as_deref(), Some(MODEL_8B));
     assert_eq!(at_est.reason, "fallback_does_not_fit");
     // 估算落在 (额度 − 1 GB, 额度]：不放得下。
-    for allocated in [est_27b, est_27b + HEADROOM_BYTES - 1] {
+    for allocated in [est_15b, est_15b + HEADROOM_BYTES - 1] {
         let rec = run(&fx, 64 * GIB, Some(allocated), &[]);
         assert_ne!(
             rec.model_id.as_deref(),
-            Some(MODEL_27B),
+            Some(MODEL_15B),
             "allocated={allocated}"
         );
         assert_eq!(
@@ -417,22 +470,18 @@ fn an_allocated_budget_leaves_the_one_gb_headroom_out_of_fits() {
         );
     }
     // 额度恰好 = 估算 + 余量：放得下。
-    let exact = run(&fx, 64 * GIB, Some(est_27b + HEADROOM_BYTES), &[]);
-    assert_eq!(exact.model_id.as_deref(), Some(MODEL_27B));
+    let exact = run(&fx, 64 * GIB, Some(est_15b + HEADROOM_BYTES), &[]);
+    assert_eq!(exact.model_id.as_deref(), Some(MODEL_15B));
     assert!(exact.fits);
     // 备选项上的 fits 同一口径。
-    let est_35b = exact
-        .alternatives
-        .iter()
-        .find(|alt| alt.model_id == MODEL_35B)
-        .unwrap()
-        .est_memory_bytes
-        .unwrap();
-    let wide = run(&fx, 64 * GIB, Some(est_35b + HEADROOM_BYTES - 1), &[]);
-    assert_eq!(wide.model_id.as_deref(), Some(MODEL_27B));
-    assert!(!wide.alternatives[0].fits, "35B 差 1 字节凑够余量");
-    let wide = run(&fx, 64 * GIB, Some(est_35b + HEADROOM_BYTES), &[]);
-    assert!(wide.alternatives[0].fits);
+    for model in [MODEL_27B, MODEL_35B] {
+        let est = alt_est(&exact, model);
+        let short = run(&fx, 64 * GIB, Some(est + HEADROOM_BYTES - 1), &[]);
+        assert_eq!(short.model_id.as_deref(), Some(MODEL_15B));
+        assert!(!alt(&short, model).fits, "{model} 差 1 字节凑够余量");
+        let enough = run(&fx, 64 * GIB, Some(est + HEADROOM_BYTES), &[]);
+        assert!(alt(&enough, model).fits, "{model}");
+    }
     // 额度小于余量本身：饱和为 0，不下溢成巨大的预算。
     let tiny = run(&fx, 64 * GIB, Some(HEADROOM_BYTES - 1), &[]);
     assert_eq!(tiny.model_id, None);
@@ -441,13 +490,13 @@ fn an_allocated_budget_leaves_the_one_gb_headroom_out_of_fits() {
     let rec = recommend_chat(&RecommendInput {
         ram_bytes: 64 * GIB,
         allocated_budget_bytes: None,
-        gpu_available_bytes: est_27b,
+        gpu_available_bytes: est_15b,
         installed: &[],
         catalog: &fx.catalog,
         bindings: &fx.bindings,
     })
     .unwrap();
-    assert_eq!(rec.model_id.as_deref(), Some(MODEL_27B));
+    assert_eq!(rec.model_id.as_deref(), Some(MODEL_15B));
 }
 
 /// #609 测试缺口：`alternatives[].reason` 取该档位行自己的代码，不随回落变成 `fallback_does_not_fit`。
@@ -460,17 +509,30 @@ fn alternatives_carry_their_tier_rows_reason_code_even_after_a_fallback() {
             .map(|alt| alt.reason.clone())
             .collect()
     };
-    assert_eq!(reasons(&run(&fx, 48 * GIB, None, &[])), ["tier_48_64gib"]);
+    assert_eq!(
+        reasons(&run(&fx, 48 * GIB, None, &[])),
+        ["tier_48_64gib", "tier_48_64gib"]
+    );
     assert_eq!(
         reasons(&run(&fx, 64 * GIB, None, &[])),
-        ["tier_64gib_plus", "tier_64gib_plus"]
+        ["tier_64gib_plus", "tier_64gib_plus", "tier_64gib_plus"]
     );
-    assert_eq!(reasons(&run(&fx, 63 * GIB, None, &[])), ["tier_48_64gib"]);
+    assert_eq!(
+        reasons(&run(&fx, 63 * GIB, None, &[])),
+        ["tier_48_64gib", "tier_48_64gib"]
+    );
     // 回落之后（顶层 reason 是 fallback_does_not_fit，或 insufficient_memory），备选项的 reason 不变。
-    let fell_back = run(&fx, 64 * GIB, Some(12_000_000_000), &[]);
+    // 10 GB 额度扣 1 GB 余量剩 9 GB：15B（约 10.47 GB）放不下，8B（约 6.83 GB）放得下。
+    let fell_back = run(&fx, 64 * GIB, Some(10_000_000_000), &[]);
     assert_eq!(fell_back.reason, "fallback_does_not_fit");
-    assert_eq!(reasons(&fell_back), ["tier_64gib_plus", "tier_64gib_plus"]);
+    assert_eq!(
+        reasons(&fell_back),
+        ["tier_64gib_plus", "tier_64gib_plus", "tier_64gib_plus"]
+    );
     let none = run(&fx, 64 * GIB, Some(1), &[]);
     assert_eq!(none.reason, "insufficient_memory");
-    assert_eq!(reasons(&none), ["tier_64gib_plus", "tier_64gib_plus"]);
+    assert_eq!(
+        reasons(&none),
+        ["tier_64gib_plus", "tier_64gib_plus", "tier_64gib_plus"]
+    );
 }
