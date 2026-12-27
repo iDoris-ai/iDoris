@@ -2400,7 +2400,7 @@ async fn an_engine_that_is_not_installed_settles_the_gate_which_opens_degraded_a
     );
     assert!(h.manager.gate_is_open());
     assert_eq!(rig.fake.launches(), 0);
-    // 冻结：用户装好引擎之后也要重启 iDoris；`start` 不接受。
+    // 自动恢复之前，仍不接受手动 `start`。
     assert_eq!(
         h.manager.start_upstream("omlx").await,
         Err(CommandError::RestartRequired)
@@ -2412,6 +2412,228 @@ async fn an_engine_that_is_not_installed_settles_the_gate_which_opens_degraded_a
             .await
             .is_err()
     );
+    h.manager.shutdown(true).await;
+}
+
+/// 只查临时目录里的 app，签名工具也用脚本替身。
+fn app_harness(rig: &Rig, codesign: CodesignPolicy) -> (Harness, Arc<ProbeScript>, PathBuf) {
+    let app = rig.work.path().join("Fake.app");
+    std::fs::create_dir_all(&app).unwrap();
+    let executable = app.join("omlx-cli");
+    let mut script = ProbeScript::new(|_| None);
+    Arc::get_mut(&mut script).unwrap().discovery = Some(DiscoveryPlan {
+        app_executables: vec![executable.clone()],
+        codesign,
+        ..DiscoveryPlan::default()
+    });
+    let h = Harness::start(
+        rig,
+        ScriptedProbeBackend::new(default_backend(rig), script.clone()),
+        Scripted::claiming(rig.port),
+        fast(),
+        StopOnExit::Owned,
+    );
+    (h, script, executable)
+}
+
+#[tokio::test]
+async fn rediscovery_is_quiet_and_bounded_until_an_app_appears() {
+    let rig = Rig::new(&Behavior::default());
+    let (h, script, executable) = app_harness(&rig, CodesignPolicy::Off);
+    h.until_state(UpstreamState::Absent).await;
+    h.manager.open_gate().unwrap();
+    let logs = h.log.lock().unwrap().clone();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for("two retries", || script.calls() >= 3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.view().state, UpstreamState::Absent);
+    assert_eq!(h.view().reason, Some(UpstreamReason::EngineNotFound));
+    assert_eq!(*h.log.lock().unwrap(), logs);
+    assert_eq!(h.failures(), (0, None));
+    assert_eq!(rig.fake.launches(), 0);
+    std::fs::copy(&rig.fake.executable, executable).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), h.until_state(UpstreamState::Ready))
+        .await
+        .unwrap();
+    assert_eq!(rig.fake.launches(), 1);
+    assert!(!h.manager.views()["omlx"].restart_required);
+    h.manager.shutdown(true).await;
+}
+
+/// 门控已经决定降级，但 Router 还在建表。即使此时装好了，也要等表挂上再重查。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rediscovery_waits_for_the_gate_to_attach_the_registry() {
+    use axum::Router;
+    use idoris_router::lifecycle::gate::{self, Finalized};
+    use idoris_router::swap::SwapApp;
+
+    let rig = Rig::new(&Behavior::default());
+    let (h, script, executable) = app_harness(&rig, CodesignPolicy::Off);
+    let manager = Arc::new(h.manager);
+    let (release, hold) = std::sync::mpsc::channel();
+    let task = gate::spawn(
+        manager.clone(),
+        h.health,
+        SwapApp::new(Router::new()),
+        SwapApp::new(Router::new()),
+        Box::new(move |_| {
+            tokio::task::block_in_place(|| hold.recv_timeout(PATIENT).unwrap());
+            Ok(Finalized {
+                data: Router::new(),
+                admin: Router::new(),
+                runtimes: RuntimeRegistry::default(),
+            })
+        }),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    wait_for("gate", || manager.gate_is_open()).await;
+    std::fs::copy(&rig.fake.executable, executable).unwrap();
+    tokio::time::sleep(fast().half_open_interval * 2).await;
+    assert_eq!(script.calls(), 1);
+    release.send(()).unwrap();
+    task.handle.await.unwrap();
+    wait_for("ready", || {
+        manager.views()["omlx"].state == UpstreamState::Ready
+    })
+    .await;
+    manager.shutdown(true).await;
+}
+
+#[tokio::test]
+async fn rediscovery_repeated_explicit_rejections_do_not_repeat_diagnostics() {
+    let rig = Rig::new(&Behavior::default());
+    let script = ProbeScript::new(|_| None);
+    let h = Harness::start_with(
+        &rig,
+        ScriptedProbeBackend::new(default_backend(&rig), script.clone()),
+        Scripted::claiming(rig.port),
+        fast(),
+        StopOnExit::Owned,
+        rig.work.path().join("missing"),
+    );
+    h.until_state(UpstreamState::Absent).await;
+    assert!(h.logged("missing"));
+    h.manager.open_gate().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for("two retries", || script.calls() >= 3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        h.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("missing"))
+            .count(),
+        1
+    );
+    h.manager.shutdown(true).await;
+}
+
+#[tokio::test]
+async fn rediscovery_waits_between_checks_and_shutdown_interrupts_the_timer() {
+    let rig = Rig::new(&Behavior::default());
+    let script = ProbeScript::new(|_| None);
+    let mut timings = fast();
+    timings.half_open_interval = Duration::from_secs(60);
+    let h = Harness::start_with(
+        &rig,
+        ScriptedProbeBackend::new(default_backend(&rig), script.clone()),
+        Scripted::claiming(rig.port),
+        timings,
+        StopOnExit::Owned,
+        rig.work.path().join("missing"),
+    );
+    h.until_state(UpstreamState::Absent).await;
+    h.manager.open_gate().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(script.calls(), 1);
+    tokio::time::timeout(Duration::from_secs(2), h.manager.shutdown(true))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rediscovery_cancels_a_slow_signature_check_on_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new(&Behavior::default());
+    let tool = rig.work.path().join("codesign");
+    std::fs::write(
+        &tool,
+        "#!/bin/sh\ntouch \"$0.started\"\nexec /bin/sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (h, _, executable) = app_harness(
+        &rig,
+        CodesignPolicy::Verify(idoris_upstream::engine::CodesignCheck {
+            tool: tool.clone(),
+            team_id: TEAM.to_owned(),
+            timeout: Duration::from_secs(60),
+        }),
+    );
+    h.until_state(UpstreamState::Absent).await;
+    h.manager.open_gate().unwrap();
+    std::fs::copy(&rig.fake.executable, executable).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for("codesign", || tool.with_extension("started").exists()),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), h.manager.shutdown(true))
+        .await
+        .unwrap();
+    assert_eq!(rig.fake.launches(), 0);
+}
+
+#[tokio::test]
+async fn rediscovery_recovers_from_a_signature_timeout_without_skipping_verification() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new(&Behavior::default());
+    let app = rig.work.path().join("Fake.app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::copy(&rig.fake.executable, app.join("omlx-cli")).unwrap();
+    let tool = rig.work.path().join("codesign");
+    std::fs::write(
+        &tool,
+        r#"#!/bin/sh
+echo "$1" >> "$0.calls"
+if [ ! -e "$0.once" ]; then
+    touch "$0.once"
+    exec /bin/sleep 30
+fi
+echo TeamIdentifier=TESTTEAM01 >&2
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (h, _, _) = app_harness(
+        &rig,
+        CodesignPolicy::Verify(idoris_upstream::engine::CodesignCheck {
+            tool: tool.clone(),
+            team_id: TEAM.to_owned(),
+            timeout: Duration::from_millis(500),
+        }),
+    );
+    h.until_state(UpstreamState::Absent).await;
+    assert!(h.logged("codesign_failed"));
+    assert_eq!(rig.fake.launches(), 0);
+    h.manager.open_gate().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), h.until_state(UpstreamState::Ready))
+        .await
+        .unwrap();
+    assert!(!h.manager.views()["omlx"].restart_required);
+    assert_eq!(
+        std::fs::read_to_string(tool.with_extension("calls")).unwrap(),
+        "--verify\n--verify\n-d\n"
+    );
+    assert_eq!(h.failures(), (0, None));
     h.manager.shutdown(true).await;
 }
 
@@ -2974,6 +3196,7 @@ struct ProbeCall {
 /// 编排探测的回答：`answer` 返回 `Some` 就用它，返回 `None` 就去问真的端口。
 struct ProbeScript {
     answer: Box<dyn Fn(ProbeCall) -> Option<EngineProbe> + Send + Sync>,
+    discovery: Option<DiscoveryPlan>,
     keyless: AtomicUsize,
     keyed: AtomicUsize,
     /// Every probe call from this (0-based, both kinds counted together) one on first sleeps for `delay` before it answers.
@@ -2991,6 +3214,7 @@ impl ProbeScript {
     fn new(answer: impl Fn(ProbeCall) -> Option<EngineProbe> + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             answer: Box::new(answer),
+            discovery: None,
             keyless: AtomicUsize::new(0),
             keyed: AtomicUsize::new(0),
             slow_from: AtomicUsize::new(usize::MAX),
@@ -3032,6 +3256,9 @@ impl EngineRecipe for ScriptedRecipe {
         self.inner.discovery_plan()
     }
     async fn discover(&self, explicit: Option<&Path>) -> Result<EngineExecutable, DiscoveryError> {
+        if let Some(plan) = &self.script.discovery {
+            return idoris_upstream::engine::discover_executable(plan, None).await;
+        }
         self.inner.discover(explicit).await
     }
     async fn version(&self, executable: &Path, timeout: Duration) -> Result<String, VersionError> {

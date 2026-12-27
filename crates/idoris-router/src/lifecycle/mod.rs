@@ -52,16 +52,16 @@
 //! # 门控
 //!
 //! 有托管卡时，完整的 Router（它的 Supervisor 在创建时对引擎采样一次）要等**所有**托管引擎「落定」才创建并替换上去
-//! （[`EngineManager::open_when_settled`]，里面是 [`EngineManager::settle`] 加 [`EngineManager::open_gate`]）：落定是 `ready`，或不会自己好的终局（配置性失败、
+//! （[`EngineManager::open_when_settled`]，里面是 [`EngineManager::settle`] 加 [`EngineManager::open_gate`]）：落定是 `ready`，或本轮启动已结束（配置性失败、
 //! `engine_not_found`、熔断……）；`starting`、`restarting` 还在往前走，不算。之前数据面除 `/health` 外一律 503，`/health` 报
 //! `phase:"starting"`。没有托管卡时整个模块不参与。
 //!
 //! **门控不被一个起不来的托管引擎无限期拖住**：别的卡（健康的 resident 卡、自定义上游）要照常服务。有引擎终局失败时**降级放行**
 //! （[`GateOutcome`]）：路由到它的请求直接 503 带原因，别的卡正常，`/health.phase` 是 `degraded`。等待有上限：到了
 //! [`EngineManager::gate_deadline`]（管理器启动之后一个启动超时）还没落定的引擎**算作落定**——放弃它（`failed` +
-//! `startup_timeout`），不等熔断（熔断最坏要近 10 分钟）。降级放行之后，没就绪的托管引擎**冻结**：不再半开重试，不再接受
-//! `start`（[`CommandError::RestartRequired`]），要重启 iDoris：它们的 Supervisor 是放行时创建的，之后引擎好了也读不到
-//! （运行期引擎换代是 v0.6.1 / S10 的事）。退出码 5 的语义不变：只有放行时已经就绪的自有引擎，之后进程退出才触发。
+//! `startup_timeout`），不等熔断（熔断最坏要近 10 分钟）。降级放行后，没就绪的引擎不接受手动启动。
+//! `absent` 是自动恢复的例外：每 60 秒重走启动决策，仍然缺失时保持原状态，不计失败。引擎通过检查后补建
+//! Supervisor，首次采样成功才发布 `ready` 并解除冻结。其他降级原因仍需重启 iDoris。
 //!
 //! # 门控放行之后的命令与 Supervisor 的账本（S6，规范 §2.11.4、勘误十）
 //!
@@ -138,8 +138,7 @@
 //!
 //! - 复位失败（引擎答不上采样、围栏还在）：Supervisor 把错误粘滞住（fail closed），这个引擎不放行，停掉，按一次失败算，退避之后
 //!   重来；Supervisor 没有了（actor 退出，或检测到自己的账本损坏）是终局，要重启 iDoris。
-//! - **放行时没就绪的上游（降级放行）冻结**：完整的 Router 里根本没有它的 Supervisor，`start`、`restart`
-//!   [`CommandError::RestartRequired`]。这是 S5 起的已知限制，不是账本过期的问题。
+//! - 降级放行后仍冻结的上游，手动启动返回 [`CommandError::RestartRequired`]。
 //!
 //! 门控放行之前这些命令照旧（真的 `start`、`restart`），但 Admin 的完整路由只在放行之后才有（放行之前除 `status` 外一律
 //! 503 `idoris_starting`），所以只有进程内的调用方用得到。

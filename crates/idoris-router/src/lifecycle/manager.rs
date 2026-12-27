@@ -236,9 +236,7 @@ pub enum CommandError {
     NotOwned,
     /// 实例任务已经结束（管理器在停止）。
     Closed,
-    /// 这个上游在门控放行时没有就绪（降级放行）：完整的 Router 里根本没有它的 Supervisor，之后即使引擎好了也读不到（给它建
-    /// Supervisor 要重建 Router，那是运行期引擎换代之外的事，S5 起就是已知限制）。放行时就绪的上游不冻结：引擎换代（`restart`、
-    /// `stop` 之后的 `start`）时它们的 Supervisor 复位（`instance` 模块的 `sync_supervisor`）。要重启 iDoris。
+    /// 降级放行时未就绪，手动启动仍需重启 iDoris。缺失的引擎后台恢复成功后解除。
     RestartRequired,
 }
 
@@ -304,8 +302,7 @@ pub struct ManagedView {
     pub port: u16,
     /// 自有引擎的进程号（`owned` 为真才有）。
     pub pid: Option<u32>,
-    /// 只有重启 iDoris 才能让这个上游回来：它在门控放行时没就绪（降级放行，冻结），完整的 Router 里没有它的 Supervisor
-    /// （[`CommandError::RestartRequired`]）。
+    /// 上游仍处于降级放行时的冻结状态（见 [`CommandError::RestartRequired`]）。
     pub restart_required: bool,
     /// iDoris 启动以来这个实例失败过几次：状态进入 `restarting` 或 `failed` 的次数。
     pub failure_count: u32,
@@ -326,7 +323,7 @@ pub(super) struct Status {
     pub state: UpstreamState,
     pub reason: Option<UpstreamReason>,
     pub owned: bool,
-    /// 终局：这个实例不会自己再往就绪走了（`Idle::Terminal`、熔断、被 `stop`、被放弃）。和 `state` 分开记：
+    /// 本轮启动已落定（包括缺失、熔断、被 `stop`、被放弃）。和 `state` 分开记：
     /// `owned_engine_exited` 在重启之前会短暂发布一次 `failed`，那不是终局，门控不能把它当成「落定」。
     pub terminal: bool,
     /// 自有引擎的进程号（`owned` 为真才有）：Admin 的只读细节（[`ManagedView::pid`]）。
@@ -362,6 +359,8 @@ pub(super) struct Shared {
     /// 完整的 Router 已经按「所有引擎落定」的判据放行（[`EngineManager::open_gate`]）：之后（放行时已经就绪的）自有引擎的进程退出
     /// 无法在进程内恢复，是退出码 5。
     pub gate_open: AtomicBool,
+    /// 由门控任务建表时必须等它挂好再重查。独立使用管理器时没有这一步。
+    pub expects_runtimes: AtomicBool,
     statuses: Mutex<BTreeMap<String, Status>>,
     /// 上游 id → 引擎种类（`GateOutcome` 要带）。
     kinds: BTreeMap<String, String>,
@@ -370,8 +369,7 @@ pub(super) struct Shared {
     /// 上游 id → 已经入队的命令的序号（从 1 起）：[`EngineManager::command`] 在**入队时**盖章，`Actor::restart_cover` 据此把
     /// 一次 `restart` 进行期间到达的 `restart` 并进它的结果里（IDORIS-CORE S6，Codex 预审 5）。
     enqueued: BTreeMap<String, AtomicU64>,
-    /// 门控放行时没有就绪的实例，只在 [`EngineManager::open_gate`] 里写一次（持有 `statuses` 的锁时写，所以与状态一致）。
-    /// 这些实例「冻结」：不再半开重试，不再接受 `start`（见 [`CommandError::RestartRequired`]）。
+    /// 降级放行时冻结的实例。缺失的引擎恢复后移出；增删都在 statuses 的锁内。
     degraded: Mutex<BTreeMap<String, ManagedFailure>>,
     /// 管理器启动的时刻：门控最晚等到这之后一个启动超时（[`EngineManager::gate_deadline`]）。
     started: Instant,
@@ -409,6 +407,13 @@ impl Shared {
         }
         let mut statuses = self.statuses.lock().unwrap_or_else(PoisonError::into_inner);
         let status = next(statuses.get(id));
+        // 缺失的引擎补齐并对好 Supervisor 之后，与 ready 同步解除 Admin 冻结。
+        if status.state == UpstreamState::Ready {
+            self.degraded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(id);
+        }
         statuses.insert(id.to_owned(), status);
         self.health
             .set_managed(id, status.state, status.reason, status.owned);
@@ -449,7 +454,7 @@ impl Shared {
         statuses.values().all(Status::is_settled)
     }
 
-    /// 这个实例在门控放行时没有就绪：冻结（不再半开重试、不再接受 `start`）。
+    /// 这个实例仍冻结：不接受手动启动，只有缺失的引擎做后台重查。
     pub fn is_frozen(&self, id: &str) -> bool {
         self.degraded
             .lock()
@@ -535,6 +540,7 @@ impl EngineManager {
             config,
             health,
             gate_open: AtomicBool::new(false),
+            expects_runtimes: AtomicBool::new(false),
             statuses: Mutex::new(BTreeMap::new()),
             kinds,
             ports,
@@ -593,7 +599,7 @@ impl EngineManager {
         self.senders.keys().cloned().collect()
     }
 
-    /// 等到每个实例都「落定」（同一时刻）：`ready`，或不会自己好的终局（配置性失败、`engine_not_found`、熔断……）。
+    /// 等到每个实例都「落定」（同一时刻）：`ready`，或本轮启动已结束（配置性失败、`engine_not_found`、熔断……）。
     /// 还在 `starting`、`restarting` 的不算。已经落定了就立刻返回。有实例一直不落定（引擎既不好也不彻底失败）时
     /// 不会返回：调用方用 [`Self::gate_deadline`] 给它一个上限，到点用 [`Self::give_up_unsettled`] 放弃。
     pub async fn wait_all_settled(&self) {
@@ -650,9 +656,8 @@ impl EngineManager {
     /// 门控放行：**在同一把锁里**确认所有实例仍然落定（[`Self::wait_all_settled`] 返回之后可能又变了：例如一个就绪的
     /// 引擎又失效了），是就把 `gate_open` 置位并返回放行的结果；不是返回 `None`，调用方回去再等。
     ///
-    /// 放行时没有就绪的实例（终局的失败）进 [`GateOutcome::degraded`]，并从这一刻起**冻结**：不再半开重试，不再接受
-    /// `start`，要重启 iDoris（它们的 Supervisor 在放行时创建，看到的是一个失败的引擎）。置位之后，已经就绪的自有
-    /// 引擎的进程退出就是退出码 5（[`Self::engine_failed`]）；冻结的实例没有进程，不会触发它。
+    /// 没就绪的实例进 [`GateOutcome::degraded`] 并冻结手动启动。只有缺失的引擎会后台重查，
+    /// 就绪后解除冻结。放行后自有引擎的进程退出是退出码 5（[`Self::engine_failed`]）。
     pub fn open_gate(&self) -> Option<GateOutcome> {
         let statuses = self
             .shared
@@ -727,6 +732,10 @@ impl EngineManager {
             }
         })
         .await;
+    }
+
+    pub(super) fn expect_runtimes(&self) {
+        self.shared.expects_runtimes.store(true, Ordering::SeqCst);
     }
 
     pub fn gate_is_open(&self) -> bool {
@@ -838,7 +847,7 @@ impl EngineManager {
     }
 
     /// 每个托管上游此刻的只读快照（`GET /admin/api/v1/upstreams`，S6）。在管理器自己的状态表的锁里一次读完，所以每个实例的
-    /// 各个字段彼此一致；冻结的名单只在 [`Self::open_gate`] 里同一把锁下写一次，所以 `restart_required` 与状态一致。
+    /// 各个字段彼此一致；冻结的名单也在同一把锁下更新，所以 `restart_required` 与状态一致。
     pub fn views(&self) -> BTreeMap<String, ManagedView> {
         let statuses = self
             .shared
@@ -1179,6 +1188,7 @@ mod tests {
             },
             health: HealthState::default(),
             gate_open: AtomicBool::new(false),
+            expects_runtimes: AtomicBool::new(false),
             statuses: Mutex::new(BTreeMap::new()),
             kinds: BTreeMap::new(),
             ports: BTreeMap::new(),

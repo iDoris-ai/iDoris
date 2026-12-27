@@ -100,7 +100,7 @@ fn managed_card(endpoint: &str) -> ComponentCard {
         serde_json::from_value(json!({
             "_degradation": "Removing these bindings disables aliases.",
             "idoris_managed": {"engine": "omlx", "mode": "auto"},
-            "idoris_role_models": {"fast": "managed-model"}
+            "idoris_role_models": {"fast": "fake-model"}
         }))
         .unwrap(),
     );
@@ -267,17 +267,32 @@ impl World {
             health.clone(),
             data.clone(),
             SwapApp::new(Router::new()),
-            Box::new(move |_outcome| {
+            Box::new(move |outcome| {
+                let runtimes = if outcome.degraded.contains_key("omlx") {
+                    let registry = RuntimeRegistry::spawn_after_gate(
+                        &cards,
+                        &BTreeMap::new(),
+                        |id| outcome.degraded.contains_key(id),
+                        Some(16 * GIB),
+                        false,
+                        &Default::default(),
+                    )?;
+                    assert!(registry.get("omlx").is_none());
+                    registry
+                } else {
+                    RuntimeRegistry::default()
+                };
                 // 没就绪的托管卡由 `health_state` 的实时快照挡住（IDORIS-CORE S6：不再有门控放行时拍下的名单）。
                 let state = AppState {
                     cards,
                     health_state: state_health,
+                    runtimes: runtimes.clone(),
                     ..AppState::default()
                 };
                 Ok(Finalized {
                     data: build_app(state),
                     admin: Router::new(),
-                    runtimes: RuntimeRegistry::default(),
+                    runtimes,
                 })
             }),
             tokio_util::sync::CancellationToken::new(),
@@ -430,11 +445,69 @@ async fn a_missing_engine_does_not_hold_the_other_cards_hostage() {
     let world = World::start(Engine::Missing, fast()).await;
     world.wait_open().await;
     assert_degraded_open(&world, "absent", "engine_not_found").await;
-    // `engine_not_found` 与同一个元素里的 `engine_kind` 一起出现（上面整个元素逐字比过）；门控放行了，托管引擎冻结。
+    // `engine_not_found` 与同一个元素里的 `engine_kind` 一起出现（上面整个元素逐字比过）；自动恢复之前，手动启动仍按降级放行的契约回答。
     assert_eq!(
         world.manager.start_upstream("omlx").await,
         Err(idoris_router::lifecycle::CommandError::RestartRequired)
     );
+    world.stop().await;
+}
+
+#[tokio::test]
+async fn rediscovery_after_install_restores_chat_through_the_same_router() {
+    // 生产建表路径的加载围栏取自进程环境。在隔离的测试进程内跑，不碰用户的状态目录。
+    use child_guard::SpawnGuarded;
+    const CHILD: &str = "IDORIS_TEST_REDISCOVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rediscovery_after_install_restores_chat_through_the_same_router",
+            ])
+            .env(CHILD, "1")
+            .spawn_guarded()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    let world = World::start(Engine::Missing, fast()).await;
+    world.wait_open().await;
+    assert_degraded_open(&world, "absent", "engine_not_found").await;
+    let fake = FakeOmlx::create(
+        world._work.path(),
+        &Behavior {
+            stateful_models: true,
+            ..Behavior::default()
+        },
+    );
+    fake.hold(fake_omlx::Hold::Status);
+    std::fs::rename(
+        &fake.executable,
+        world._work.path().join("no-such-omlx-cli"),
+    )
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for("startup sample", || fake.requests_of("/api/status") != 0),
+    )
+    .await
+    .unwrap();
+    assert!(world.health.managed_failure("omlx").is_some());
+    assert_eq!(
+        world.chat("idoris/fast").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fake.release(fake_omlx::Hold::Status);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for("ready", || world.health.managed_failure("omlx").is_none()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(world.health().await["phase"], "ready");
+    let (status, _, body) = world.chat("idoris/fast").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fake.model_loads(), 1);
     world.stop().await;
 }
 
