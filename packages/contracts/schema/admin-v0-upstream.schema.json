@@ -22,7 +22,8 @@
         "fence_pending",
         "budget_zero",
         "base_unavailable",
-        "startup_latched"
+        "startup_latched",
+        "engine_verify_timeout"
       ]
     },
     "managed": { "type": "boolean" },

@@ -42,4 +42,11 @@
 /// `data: {"error":{"type":"upstream_stream_aborted",...}}` frame instead); `stream_options` is
 /// accepted with it, restricted to `{"include_usage": bool}`. Every 1.3.x field and behavior is
 /// unchanged.
-pub const CONTRACT_VERSION: &str = "1.4.0";
+///
+/// `1.5.0`: additive only (interface spec revision 1.9). `upstreams[].reason` (`/health` and Admin)
+/// gains the value `engine_verify_timeout`, paired with `state:"absent"`: the engine's executable is
+/// there but its signature check (`codesign --verify` / `-d`) timed out, typically on a busy machine.
+/// It is not a final verdict: iDoris re-runs the full discovery about once a minute and the upstream
+/// goes `ready` once a check completes. A real signature failure is still `engine_not_found`.
+/// Every 1.4.x field and behavior is unchanged.
+pub const CONTRACT_VERSION: &str = "1.5.0";

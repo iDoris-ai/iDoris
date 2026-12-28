@@ -37,7 +37,12 @@
  *   `data: {"error":{"type":"upstream_stream_aborted",...}}` 后结束）；此时可带
  *   `stream_options`，但只允许 `{"include_usage": bool}`。1.3.x 的字段和行为不变。
  *
+ * - v1.5.0：加法新增 —— `upstreams[].reason`（`/health` 与 Admin）多一个取值
+ *   `engine_verify_timeout`，与 `state:"absent"` 配对：引擎的可执行文件在，但签名校验
+ *   （`codesign --verify` / `-d`）超时了，多见于机器忙时。它不是终局：iDoris 约每 60 秒完整重查一次，
+ *   校验跑完就转 `ready`。签名真的不对仍是 `engine_not_found`。1.4.x 的字段和行为不变。
+ *
  * `pnpm check:contract-drift` 会把本常量、Rust 常量与 conformance 的 health
  * 期望机械比对；任何一侧单独修改都会失败（B1 task39 / FU-21 的常量漂移部分）。
  */
-export const CONTRACT_VERSION = "1.4.0";
+export const CONTRACT_VERSION = "1.5.0";

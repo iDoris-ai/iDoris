@@ -36,8 +36,8 @@ pub(super) enum Command {
     Start,
     Stop,
     Restart,
-    /// 门控等的时间到了（启动超时），这个实例还没落定：放弃。停掉半拉起的引擎，报 `failed` + `startup_timeout`，
-    /// 不再重试（[`EngineManager::give_up_unsettled`]）。已经落定的实例当场回答，什么也不改。
+    /// 门控等的时间到了（启动超时），这个实例还没落定：放弃本轮启动。停掉半拉起的引擎，报 `failed` + `startup_timeout`，
+    /// 之后每个半开间隔（60 秒）在后台低频重试，不计入熔断（[`EngineManager::give_up_unsettled`]）。已经落定的实例当场回答，什么也不改。
     GiveUp,
     /// iDoris 停止：收尾并结束任务。`stop_engine` 为假时让自有引擎继续跑。`deadline` 是整个停止必须完成的期限
     /// （信号停止：launcher 在 SIGTERM 之后 17 秒 SIGKILL iDoris，见 `crate::stop::STOP_DEADLINE`）：停引擎的宽限只拿期限里剩下的
@@ -179,9 +179,12 @@ enum Count {
 /// 空闲时在等什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Idle {
-    /// 找不到合格的可执行文件：落定后低频重试，不计入熔断。
+    /// 找不到合格的可执行文件（或签名校验超时）：落定后低频重试，不计入熔断。
     Absent,
-    /// 终态（配置性的 `failed`、`unavailable`、被放弃）：只等命令。
+    /// 门控到点放弃了本轮启动（`failed` + `startup_timeout`），或端口上的监听者在一个启动超时里答不上来（`unavailable` +
+    /// `startup_timeout`）：同 [`Idle::Absent`]，每个半开间隔在后台重试一次，重试期间保持原状态、不计入熔断，就绪后补建 Supervisor。
+    GivenUp,
+    /// 终态（配置性的 `failed`、`unavailable`）：只等命令。
     Terminal,
     /// 熔断（`failed` + `crash_loop`）：每隔半开间隔重试一次，也等命令；门控降级放行之后不再重试（冻结）。
     CrashLoop,
@@ -201,8 +204,8 @@ enum Step {
 enum Attempt {
     /// 引擎就绪（`Actor::engine` 或 `Actor::external` 已设）。
     Ready,
-    /// 可执行文件缺失或校验失败。
-    Absent,
+    /// 可执行文件缺失或校验失败（`engine_not_found`），或者签名校验超时（`engine_verify_timeout`）。
+    Absent { reason: UpstreamReason },
     /// 终态：不会自己好，等 `start`（门控降级放行时没就绪的实例冻结，连 `start` 也不接受，见 `Actor::frozen`）。
     Terminal {
         state: UpstreamState,
@@ -384,6 +387,19 @@ pub(super) struct Actor {
     /// 操作员的 `stop`、`restart` 已经被受理、退役还没确认的那个引擎（pid）：之后 iDoris 停止时（哪怕 `stop_on_exit:"never"` 的正常退出）这个引擎也要停掉，
     /// 不能把一个已经受理了的停止放手成一个在跑的引擎（Codex 复审三 M）。绑在引擎的身份上：那个引擎的退役确认了就清掉，之后的替身不受它影响（复审四 M）。
     retire_accepted: Option<u32>,
+    /// 这一轮启动决策是被放弃的实例的后台重试（[`Idle::GivenUp`]）：不发布 `starting`、失败不进熔断窗口，起不来就回到原来的
+    /// `failed`/`unavailable` + `startup_timeout` 等下一次。每轮 [`Actor::attempt_cycle`] 开头重算。
+    background_retry: bool,
+    /// 后台重查（缺失的、被放弃的实例）这一轮的序号：每轮结束写一行「后台重试（第 N 次）：结果」。重判（[`Attempt::Redecide`]）的
+    /// 继续不算新的一轮。就绪后清零。
+    background_round: Option<u32>,
+    background_rounds: u32,
+    /// 这一轮的结果，给那一行日志用。
+    round_note: Option<String>,
+    /// 这一轮发现阶段的拒绝明细（后台重查时并进那一行，不另写）。
+    discovery_detail: Option<String>,
+    /// 已经写过「熔断、已停止自动重试」那一行（冻结的熔断只写一次）。
+    crash_freeze_advised: bool,
 }
 
 impl Actor {
@@ -421,6 +437,12 @@ impl Actor {
             external_path: false,
             condemned: None,
             retire_accepted: None,
+            background_retry: false,
+            background_round: None,
+            background_rounds: 0,
+            round_note: None,
+            discovery_detail: None,
+            crash_freeze_advised: false,
         }
     }
 
@@ -494,7 +516,8 @@ impl Actor {
         self.emit(state, reason, true, Count::Edge);
     }
 
-    /// 门控是在这个实例没有就绪的时候降级放行的：它冻结，不再半开重试，不再接受 `start`（要重启 iDoris）。
+    /// 门控是在这个实例没有就绪的时候降级放行的：它冻结，不再接受 `start`（要重启 iDoris）；熔断不再半开重试。缺失的与被放弃的
+    /// 实例照样后台重查（[`Idle::Absent`]、[`Idle::GivenUp`]），就绪后解冻。
     fn frozen(&self) -> bool {
         self.shared.is_frozen(&self.plan.id)
     }
@@ -666,7 +689,7 @@ impl Actor {
             Command::GiveUp if self.state == UpstreamState::Ready || self.terminal => {
                 Some(Ok(self.view()))
             }
-            // 降级放行时冻结手动启动，缺失的引擎自动恢复后才解除。
+            // 降级放行时冻结手动启动，缺失的、被放弃的引擎自动恢复后才解除。
             Command::Start | Command::Restart if self.frozen() => {
                 Some(Err(CommandError::RestartRequired))
             }
@@ -1126,10 +1149,10 @@ impl Actor {
                 if let Some(owned) = self.engine.take() {
                     self.stop_engine(owned).await;
                 }
-                self.log("门控等的时间到了而引擎还没就绪：放弃，不再重试");
+                self.log("门控等的时间到了而引擎还没就绪：放弃本轮启动，之后约每 60 秒在后台重试（每次一行日志）");
                 self.publish_terminal(UpstreamState::Failed, Some(UpstreamReason::StartupTimeout));
                 answer(Ok(self.view()));
-                Step::Idle(Idle::Terminal)
+                Step::Idle(Idle::GivenUp)
             }
             // 命令在等待期间收到、门控在这之后才放行：现在按放行之后的规矩回答（`immediate_answer` 只看收到那一刻）。
             Command::Start | Command::Restart if self.frozen() => {
@@ -1295,12 +1318,42 @@ impl Actor {
     // 步骤
     // -----------------------------------------------------------------------------------------
 
+    /// 一轮启动决策。后台重查（缺失的、被放弃的实例）每轮结束写一行「后台重试（第 N 次）：结果」，不多写（owner 2026-12-28）。
     async fn attempt_cycle(&mut self) -> Step {
+        let continuing = self.redecide_since.is_some();
+        // 后台重查沿用 absent（或被放弃的 `failed`/`unavailable` + `startup_timeout`）与原因，避免每轮切换状态。
+        self.background_retry = self.op.is_none() && given_up(self.state, self.reason);
+        if !continuing {
+            self.background_round = (self.op.is_none()
+                && (self.background_retry || self.state == UpstreamState::Absent))
+                .then(|| {
+                    self.background_rounds = self.background_rounds.saturating_add(1);
+                    self.background_rounds
+                });
+        }
+        self.round_note = None;
+        self.discovery_detail = None;
+        let step = self.attempt_cycle_inner().await;
+        if let (Some(round), Some(note)) = (self.background_round, self.round_note.take()) {
+            self.log(&format!("后台重试（第 {round} 次）：{note}"));
+        }
+        if self.state == UpstreamState::Ready {
+            self.background_rounds = 0;
+            self.background_round = None;
+        }
+        step
+    }
+
+    fn note(&mut self, note: impl Into<String>) {
+        self.round_note = Some(note.into());
+    }
+
+    async fn attempt_cycle_inner(&mut self) -> Step {
         // 操作员的 `restart` 从受理到就绪一直是 `restarting`（Agent24 对它有界等待），不记失败；别的（冷启动、`start`、半开重试）
-        // 是 `starting`。后台重查沿用 absent 与原因，避免每轮切换状态、刷日志。
+        // 是 `starting`。
         if self.op == Some(Op::Restart) {
             self.publish_uncounted(UpstreamState::Restarting, None);
-        } else if self.state != UpstreamState::Absent {
+        } else if self.state != UpstreamState::Absent && !self.background_retry {
             self.publish(UpstreamState::Starting, None);
         }
         let outcome = self.attempt().await;
@@ -1315,12 +1368,18 @@ impl Actor {
                 self.redecide_since = None;
                 match self.sync_supervisor().await {
                     Synced::Done => {
+                        self.note("引擎就绪");
                         // 水位与 `ready` 的发布是**一步**（盖章的锁里，Codex 复审 L4 的 L4' 与第二轮）：每个在 `ready` 对外可见之前盖章的命令都不超过水位
                         // （并入这次操作），每个在它可见之后盖章的都超过（一次新的重启）；两步分开，之间盖章的 `restart` 会被当成新的、把刚拉起的引擎又换掉。
                         self.publish_ready_finishing_op();
                         Step::Supervise
                     }
                     // Supervisor 的账本没能跟上：这个引擎不能放行，停掉它（`sync_supervisor` 已经停了），按一次失败算，退避之后重来。
+                    Synced::Retry if self.background_retry => {
+                        self.revoke_external_authorization();
+                        self.note("引擎答话了，但 Supervisor 的首次采样失败，已停掉引擎，稍后再试");
+                        self.stay_given_up().await
+                    }
                     Synced::Retry => {
                         self.revoke_external_authorization();
                         self.fail(Some(UpstreamReason::StartupLatched)).await
@@ -1330,6 +1389,7 @@ impl Actor {
                     // Supervisor 没有了：不会自己好，要重启 iDoris。
                     Synced::Permanent => {
                         self.revoke_external_authorization();
+                        self.note("Supervisor 已不可用，停止后台重试，需要重启 iDoris");
                         self.finish_op();
                         self.publish_terminal(
                             UpstreamState::Failed,
@@ -1339,18 +1399,52 @@ impl Actor {
                     }
                 }
             }
-            Attempt::Absent => {
+            // 缺失或签名校验超时：发布真实的原因，同样每个半开间隔重查（被放弃的实例也一样：`absent` 比沿用旧状态更准确）。
+            Attempt::Absent { reason } => {
                 self.redecide_since = None;
+                let note = match reason {
+                    UpstreamReason::EngineVerifyTimeout => "签名校验超时".to_owned(),
+                    _ => format!(
+                        "仍找不到合格的引擎（{}）",
+                        self.discovery_detail.as_deref().unwrap_or("没有安装")
+                    ),
+                };
+                self.note(note);
                 self.finish_op();
-                self.publish_terminal(UpstreamState::Absent, Some(UpstreamReason::EngineNotFound));
+                self.publish_terminal(UpstreamState::Absent, Some(reason));
                 Step::Idle(Idle::Absent)
+            }
+            // 后台重试里可能是暂时的终态（端口被占、端口上的监听者答不上来）：保持原状态，继续低频重试。
+            Attempt::Terminal { reason, .. }
+                if self.background_retry && retries_in_background(reason) =>
+            {
+                self.redecide_since = None;
+                self.note(format!("仍未就绪（{}）", reason_text(reason)));
+                self.stay_given_up().await
             }
             Attempt::Terminal { state, reason } => {
                 self.redecide_since = None;
+                if self.background_round.is_some() {
+                    self.note(format!(
+                        "{}：不会自己好，停止后台重试",
+                        Self::state_line(state, reason)
+                    ));
+                }
                 // 终局的失败之后端点保持封上（Codex 审计 H1）：上面那条对每一条非 `Ready` 的出口统一做了。操作的结束先于发布（L4'；没有换上引擎，不记水位）。
                 self.finish_op();
                 self.publish_terminal(state, reason);
-                Step::Idle(Idle::Terminal)
+                // 端口上的监听者在一个启动超时里答不上来（`unavailable` + `startup_timeout`）：机器忙时可能是暂时的，后台低频重试。
+                if given_up(state, reason) {
+                    Step::Idle(Idle::GivenUp)
+                } else {
+                    Step::Idle(Idle::Terminal)
+                }
+            }
+            // 被放弃的实例的后台重试又没起来：不进熔断窗口、不退避，保持原状态，等下一个半开间隔。
+            Attempt::Failure { reason } if self.background_retry => {
+                self.redecide_since = None;
+                self.note(format!("仍未就绪（{}）", reason_text(reason)));
+                self.stay_given_up().await
             }
             Attempt::Failure { reason } => {
                 self.redecide_since = None;
@@ -1366,6 +1460,18 @@ impl Actor {
     fn finish_op(&mut self) {
         self.op = None;
         self.op_launched = false;
+    }
+
+    /// 被放弃的实例的一次后台重试没有成功：确认半拉起的引擎已经停掉（失败的出口都已经停了，这里兜底），回到原来的
+    /// `failed`/`unavailable` + `startup_timeout`（状态与原因都没变：不计 `failure_count`），等下一个半开间隔。
+    async fn stay_given_up(&mut self) -> Step {
+        if let Some(owned) = self.engine.take() {
+            self.stop_engine(owned).await;
+        }
+        self.finish_op();
+        let (state, reason) = (self.state, self.reason);
+        self.publish_terminal(state, reason);
+        Step::Idle(Idle::GivenUp)
     }
 
     /// 一次 `start`、`restart` 操作成功做完（引擎就绪）：发布 `ready`，并在**同一步**里记下 `restart` 的水位——之前入队的 `restart` 并进这次操作的结果
@@ -1411,15 +1517,23 @@ impl Actor {
         let started = *self.redecide_since.get_or_insert_with(Instant::now);
         if started.elapsed() >= self.timings().startup_timeout {
             self.redecide_since = None;
+            if self.background_retry {
+                self.note("端口上的情况反复变化，仍未就绪");
+                return self.stay_given_up().await;
+            }
             // 重判耗尽直接发布终态，不经 `Attempt::Terminal`；端点已经在 `attempt_cycle` 里随这一轮的出口封上了（Codex 终审 H2）。
+            // 机器忙时可能是暂时的：之后后台低频重试（[`Idle::GivenUp`]）。
             self.finish_op();
             self.publish_terminal(
                 UpstreamState::Unavailable,
                 Some(UpstreamReason::StartupTimeout),
             );
-            return Step::Idle(Idle::Terminal);
+            return Step::Idle(Idle::GivenUp);
         }
-        self.log("端口上的情况在判断期间变了：重新判断（不算失败）");
+        // 后台重查里不逐次写：这一轮的结果最后并成一行。
+        if self.background_round.is_none() {
+            self.log("端口上的情况在判断期间变了：重新判断（不算失败）");
+        }
         let pause = self.timings().ready_initial_interval;
         let _ = self.wait(pause).await;
         Step::Attempt
@@ -1437,6 +1551,9 @@ impl Actor {
             Count::Edge
         };
         if self.window.tripped(now) {
+            let frozen = self.frozen();
+            self.log_crash_loop_advice(frozen);
+            self.crash_freeze_advised = frozen;
             // `count` 已经按操作算好了（上面）：结束操作先于发布（L4'）。
             self.finish_op();
             self.emit(
@@ -1453,9 +1570,61 @@ impl Actor {
         Step::Attempt
     }
 
+    /// 熔断时给人看的一行：发生了什么、可能的原因、怎么恢复、引擎日志在哪（owner 2026-12-28）。
+    ///
+    /// 分两种情况（grok 二审 M2）：门控降级放行时冻结的，不再半开重试，写「已停止自动重试」；没冻结的（放行之前，或曾经就绪、
+    /// 之后才熔断）仍每个半开间隔试一次，写「仍会每 60 秒再试一次」。放行之前熔断、随后被冻结的，冻结时再写一行（[`Self::idle`]）。
+    fn log_crash_loop_advice(&self, frozen: bool) {
+        let t = self.timings();
+        let text = |duration: Duration| {
+            let secs = duration.as_secs();
+            if secs >= 60 && secs.is_multiple_of(60) {
+                format!("{} 分钟", secs / 60)
+            } else if secs == 0 {
+                format!("{} 毫秒", duration.as_millis())
+            } else {
+                format!("{secs} 秒")
+            }
+        };
+        // 重试间隔按秒写（「每 60 秒」），与 §2.11.6 的文案一致。
+        let seconds = |duration: Duration| match duration.as_secs() {
+            0 => format!("{} 毫秒", duration.as_millis()),
+            secs => format!("{secs} 秒"),
+        };
+        let window = text(t.crash_window);
+        let (what, recover) = if frozen {
+            (
+                "已停止自动重试".to_owned(),
+                "在 Agent24 里重启本地模型服务，或者重启 iDoris",
+            )
+        } else {
+            (
+                format!(
+                    "暂停连续重启，之后仍会每 {}再试一次",
+                    seconds(t.half_open_interval)
+                ),
+                "可以等它自己恢复；一直不好就在 Agent24 里重启本地模型服务，或者重启 iDoris",
+            )
+        };
+        let kind = self.plan.backend.kind();
+        let log = self
+            .shared
+            .config
+            .state_dir
+            .join(idoris_upstream::engine::LOGS_DIR)
+            .join(format!("{}.log", kind.as_str()));
+        self.log(&format!(
+            "引擎在 {window}内连续失败超过 {} 次，{what}。可能的原因：内存不够、模型文件损坏、引擎（{}）版本有问题。\
+             恢复办法：{recover}。引擎日志：{}",
+            t.crash_limit,
+            kind.as_str(),
+            log.display()
+        ));
+    }
+
     async fn idle(&mut self, idle: Idle) -> Step {
         let delay = match idle {
-            Idle::Absent | Idle::CrashLoop => self.timings().half_open_interval,
+            Idle::Absent | Idle::GivenUp | Idle::CrashLoop => self.timings().half_open_interval,
             // 没有计时器：只等命令。给一个足够长的上限，`wait` 返回「没被打断」时重新等。
             Idle::Terminal | Idle::Stopped => Duration::from_secs(24 * 3600),
         };
@@ -1464,15 +1633,23 @@ impl Actor {
         }
         match idle {
             // 等完整的 Router 挂上共享的 Supervisor 表，避免补建与门控放行交错。
-            Idle::Absent
+            Idle::Absent | Idle::GivenUp
                 if self.shared.expects_runtimes.load(Ordering::SeqCst)
                     && self.shared.runtimes.get().is_none() =>
             {
                 Step::Idle(idle)
             }
-            Idle::Absent => Step::Attempt,
+            // 完整地重走启动决策（所有权、端口、可执行文件与签名、拉起），不跳过任何检查。
+            Idle::Absent | Idle::GivenUp => Step::Attempt,
             // 其他降级放行的实例保持冻结。
-            Idle::CrashLoop if self.frozen() => Step::Idle(idle),
+            Idle::CrashLoop if self.frozen() => {
+                // 放行之前熔断、放行时被冻结：之前那行说的「仍会再试」不再成立，补一行。
+                if !self.crash_freeze_advised {
+                    self.crash_freeze_advised = true;
+                    self.log_crash_loop_advice(true);
+                }
+                Step::Idle(idle)
+            }
             // 半开：试一次。
             Idle::CrashLoop => Step::Attempt,
             Idle::Terminal | Idle::Stopped => Step::Idle(idle),
@@ -1685,8 +1862,12 @@ impl Actor {
             .executables
             .get(self.plan.backend.kind().as_str())
             .cloned();
+        let discovery_recipe = self
+            .plan
+            .backend
+            .discovery_recipe(&self.shared.config.state_dir);
         let Some(result) = self
-            .unless_shutdown(probe_recipe.discover(explicit.as_deref()))
+            .unless_shutdown(discovery_recipe.discover(explicit.as_deref()))
             .await
         else {
             return Attempt::Interrupted;
@@ -1694,19 +1875,25 @@ impl Actor {
         let found = match result {
             Ok(found) => found,
             Err(error) => {
-                if self.state != UpstreamState::Absent
-                    && let DiscoveryError::Rejected(rejections) = error
-                {
+                // 签名校验超时是「还没有结论」，不是签名错误：单独的原因码，同样低频重查（wire 1.5.0）。
+                let reason = if error.is_verify_timeout() {
+                    UpstreamReason::EngineVerifyTimeout
+                } else {
+                    UpstreamReason::EngineNotFound
+                };
+                if let DiscoveryError::Rejected(rejections) = error {
                     let detail: Vec<String> = rejections
                         .iter()
                         .map(|r| format!("{}：{}", r.path.display(), r.reason.code()))
                         .collect();
-                    self.log(&format!(
-                        "找到的可执行文件没有通过校验（{}）",
-                        detail.join("；")
-                    ));
+                    let detail = detail.join("；");
+                    // 后台重查并进这一轮的那一行；第一次照旧单独写。
+                    if self.background_round.is_none() {
+                        self.log(&format!("找到的可执行文件没有通过校验（{detail}）"));
+                    }
+                    self.discovery_detail = Some(detail);
                 }
-                return Attempt::Absent;
+                return Attempt::Absent { reason };
             }
         };
 
@@ -2808,6 +2995,25 @@ const BUSY_PAUSE: Duration = Duration::from_millis(10);
 
 /// Supervisor 复位失败之后的出路：它没有了（actor 已退出，或者检测到自己的账本损坏而中毒：中毒的 actor 不被复位，每次都是同一个
 /// 回答）不会自己好，要重启 iDoris；别的（采样不到新进程、围栏还在、一直忙）一会儿再试。
+/// 被门控放弃、或在一个启动超时里没等到答话的实例：后台低频重试（[`Idle::GivenUp`]）。
+fn given_up(state: UpstreamState, reason: Option<UpstreamReason>) -> bool {
+    reason == Some(UpstreamReason::StartupTimeout)
+        && matches!(state, UpstreamState::Failed | UpstreamState::Unavailable)
+}
+
+/// 后台重试里遇到的终态，哪些可能是暂时的、继续重试：端口被占、端口上的监听者答不上来（机器忙时都可能）。
+/// 配置性的（`budget_zero`、`base_unavailable`、`fence_pending`、模型目录取不到、`auth_required`、`auth_failed`）不会自己好。
+fn retries_in_background(reason: Option<UpstreamReason>) -> bool {
+    matches!(
+        reason,
+        Some(UpstreamReason::PortInUse | UpstreamReason::StartupTimeout)
+    )
+}
+
+fn reason_text(reason: Option<UpstreamReason>) -> &'static str {
+    reason.map_or("引擎没有就绪", UpstreamReason::as_str)
+}
+
 fn classify_reset_failure(error: &BackendError) -> Synced {
     match error {
         BackendError::SupervisorUnavailable | BackendError::InvariantViolation { .. } => {

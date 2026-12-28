@@ -88,6 +88,7 @@ pub struct OmlxRecipe {
     home: Option<PathBuf>,
     search_dirs: Vec<PathBuf>,
     codesign: CodesignPolicy,
+    signature_cache_dir: Option<PathBuf>,
     model_dir: Option<PathBuf>,
     base_path: Option<PathBuf>,
 }
@@ -105,6 +106,7 @@ impl OmlxRecipe {
             home: None,
             search_dirs: Vec::new(),
             codesign: CodesignPolicy::Verify(CodesignCheck::new(OMLX_TEAM_ID)),
+            signature_cache_dir: None,
             model_dir: None,
             base_path: None,
         }
@@ -125,6 +127,13 @@ impl OmlxRecipe {
     /// 签名策略；缺省是对 `.app` 里的候选做 codesign 检查。
     pub fn with_codesign(mut self, policy: CodesignPolicy) -> Self {
         self.codesign = policy;
+        self
+    }
+
+    /// 签名校验结果的清单目录（[`DiscoveryPlan::signature_cache_dir`]）：bundle 没变时跳过 `codesign --verify --strict`。
+    /// 缺省不缓存。
+    pub fn with_signature_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.signature_cache_dir = Some(dir.into());
         self
     }
 
@@ -217,6 +226,7 @@ impl EngineRecipe for OmlxRecipe {
             search_dirs: self.search_dirs.clone(),
             binary_names: vec![BINARY_NAME.to_owned()],
             codesign: self.codesign.clone(),
+            signature_cache_dir: self.signature_cache_dir.clone(),
         }
     }
 

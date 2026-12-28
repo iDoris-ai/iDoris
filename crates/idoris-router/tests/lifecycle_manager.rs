@@ -2439,19 +2439,30 @@ fn app_harness(rig: &Rig, codesign: CodesignPolicy) -> (Harness, Arc<ProbeScript
 #[tokio::test]
 async fn rediscovery_is_quiet_and_bounded_until_an_app_appears() {
     let rig = Rig::new(&Behavior::default());
-    let (h, script, executable) = app_harness(&rig, CodesignPolicy::Off);
+    let (h, _script, executable) = app_harness(&rig, CodesignPolicy::Off);
     h.until_state(UpstreamState::Absent).await;
     h.manager.open_gate().unwrap();
-    let logs = h.log.lock().unwrap().clone();
+    let logs = h.log.lock().unwrap().len();
     tokio::time::timeout(
         Duration::from_secs(4),
-        wait_for("two retries", || script.calls() >= 3),
+        wait_for("two retries", || h.logged("后台重试（第 2 次）")),
     )
     .await
     .unwrap();
     assert_eq!(h.view().state, UpstreamState::Absent);
     assert_eq!(h.view().reason, Some(UpstreamReason::EngineNotFound));
-    assert_eq!(*h.log.lock().unwrap(), logs);
+    // 每轮正好一行，没有别的（owner 2026-12-28）。
+    let added = h.log.lock().unwrap()[logs..].to_vec();
+    assert_eq!(added.len(), 2, "{added:?}");
+    for (round, line) in added.iter().enumerate() {
+        assert!(
+            line.contains(&format!(
+                "后台重试（第 {} 次）：仍找不到合格的引擎（没有安装）",
+                round + 1
+            )),
+            "{line}"
+        );
+    }
     assert_eq!(h.failures(), (0, None));
     assert_eq!(rig.fake.launches(), 0);
     std::fs::copy(&rig.fake.executable, executable).unwrap();
@@ -2523,15 +2534,13 @@ async fn rediscovery_repeated_explicit_rejections_do_not_repeat_diagnostics() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        h.log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|line| line.contains("missing"))
-            .count(),
-        1
-    );
+    // 第一次单独写一行明细；之后每轮重查只写一行，明细并在里面。
+    let lines = h.log.lock().unwrap().clone();
+    let count = |needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+    assert_eq!(count("找到的可执行文件没有通过校验"), 1);
+    let rounds = count("后台重试（第");
+    assert!(rounds >= 2, "{rounds}");
+    assert_eq!(count("missing"), 1 + rounds);
     h.manager.shutdown(true).await;
 }
 
@@ -2618,11 +2627,15 @@ echo TeamIdentifier=TESTTEAM01 >&2
         CodesignPolicy::Verify(idoris_upstream::engine::CodesignCheck {
             tool: tool.clone(),
             team_id: TEAM.to_owned(),
-            timeout: Duration::from_millis(500),
+            // Long enough that the later, passing calls never time out under load.
+            timeout: Duration::from_secs(3),
         }),
     );
-    h.until_state(UpstreamState::Absent).await;
-    assert!(h.logged("codesign_failed"));
+    // 签名校验超时：不是「找不到引擎」，是独立的、可重试的 `engine_verify_timeout`（wire 1.5.0），状态 `absent`。
+    let status = h.until_state(UpstreamState::Absent).await;
+    assert_eq!(status.reason, Some(UpstreamReason::EngineVerifyTimeout));
+    assert!(h.logged("codesign_timed_out"));
+    assert!(!h.logged("codesign_failed"));
     assert_eq!(rig.fake.launches(), 0);
     h.manager.open_gate().unwrap();
     tokio::time::timeout(Duration::from_secs(10), h.until_state(UpstreamState::Ready))
@@ -2632,6 +2645,93 @@ echo TeamIdentifier=TESTTEAM01 >&2
     assert_eq!(
         std::fs::read_to_string(tool.with_extension("calls")).unwrap(),
         "--verify\n--verify\n-d\n"
+    );
+    assert_eq!(h.failures(), (0, None));
+    h.manager.shutdown(true).await;
+}
+
+/// 签名真的不对（`codesign --verify` 非零退出、团队不符）：原有处理不变，`absent` + `engine_not_found`，不会因为重查而放行。
+#[tokio::test]
+async fn a_real_signature_failure_stays_engine_not_found_across_rechecks() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new(&Behavior::default());
+    let tool = rig.work.path().join("codesign");
+    std::fs::write(
+        &tool,
+        r#"#!/bin/sh
+echo "$1" >> "$0.calls"
+if [ -e "$0.wrong-team" ]; then
+    echo TeamIdentifier=OTHERTEAM1 >&2
+    exit 0
+fi
+echo "bundle: invalid signature" >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (h, script, executable) = app_harness(
+        &rig,
+        CodesignPolicy::Verify(idoris_upstream::engine::CodesignCheck {
+            tool: tool.clone(),
+            team_id: TEAM.to_owned(),
+            timeout: Duration::from_secs(60),
+        }),
+    );
+    std::fs::copy(&rig.fake.executable, executable).unwrap();
+    let status = h.until_state(UpstreamState::Absent).await;
+    assert_eq!(status.reason, Some(UpstreamReason::EngineNotFound));
+    assert!(h.logged("codesign_failed"));
+    h.manager.open_gate().unwrap();
+    let _ = &script;
+    let calls_of = |what: &str| {
+        std::fs::read_to_string(tool.with_extension("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == what)
+            .count()
+    };
+    // 每一轮重查写一行，并且完整地重做签名校验：第 N 轮的那一行写出时，`--verify` 正好跑了 1 + N 次（下一轮在半开间隔之后）。
+    for round in 1..=2 {
+        let line = format!("后台重试（第 {round} 次）：仍找不到合格的引擎");
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for("a recheck", || h.logged(&line)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls_of("--verify"), 1 + round, "round {round}");
+        assert_eq!(calls_of("-d"), 0, "a failed --verify stops before -d");
+    }
+    assert!(h.logged("后台重试（第 2 次）：仍找不到合格的引擎（") && h.logged("codesign_failed）"));
+    // 团队不符：`--verify` 过了，`-d` 读出别的团队，每轮都两步都做。
+    std::fs::write(tool.with_extension("wrong-team"), "").unwrap();
+    let line = "后台重试（第 3 次）";
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for("round 3", || h.logged(line)),
+    )
+    .await
+    .unwrap();
+    let (verifies, describes) = (calls_of("--verify"), calls_of("-d"));
+    for round in 4..=5 {
+        let line = format!("后台重试（第 {round} 次）：仍找不到合格的引擎");
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for("a recheck", || h.logged(&line)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls_of("--verify"), verifies + round - 3, "round {round}");
+        assert_eq!(calls_of("-d"), describes + round - 3, "round {round}");
+    }
+    assert!(h.logged("team_mismatch"));
+    assert_eq!(h.view().state, UpstreamState::Absent);
+    assert_eq!(h.view().reason, Some(UpstreamReason::EngineNotFound));
+    assert_eq!(
+        rig.fake.launches(),
+        0,
+        "never launched with a bad signature"
     );
     assert_eq!(h.failures(), (0, None));
     h.manager.shutdown(true).await;
@@ -2668,8 +2768,28 @@ async fn a_tripped_breaker_settles_the_gate_and_no_half_open_retry_follows_a_deg
     assert_eq!(h.view().state, UpstreamState::Failed);
     let launches = rig.fake.launches();
     assert_eq!(launches, 3, "three failed starts, then the breaker");
+    // 熔断时给人看的一行：发生了什么、可能的原因、怎么恢复、引擎日志在哪。熔断发生在放行之前（还没冻结）：说「仍会再试」。
+    let log = rig.state_dir().join("logs/omlx.log");
+    let causes = "可能的原因：内存不够、模型文件损坏、引擎（omlx）版本有问题。";
+    assert_eq!(
+        h.logged_count(&format!(
+            "暂停连续重启，之后仍会每 400 毫秒再试一次。{causes}"
+        )),
+        1,
+        "{:?}",
+        h.log.lock().unwrap()
+    );
+    assert!(h.logged(&format!("引擎日志：{}", log.display())));
     // 降级放行之后不再半开重试（门控放行之前会，见 `a_crash_loop_trips_…`）：半开间隔是 400 毫秒，等四个。
     tokio::time::sleep(Duration::from_millis(1700)).await;
+    // 放行时被冻结：补一行「已停止自动重试」，只写一次。
+    assert_eq!(
+        h.logged_count(&format!("已停止自动重试。{causes}")),
+        1,
+        "{:?}",
+        h.log.lock().unwrap()
+    );
+    assert!(h.logged("恢复办法：在 Agent24 里重启本地模型服务，或者重启 iDoris。"));
     assert_eq!(
         rig.fake.launches(),
         launches,
@@ -2746,7 +2866,7 @@ async fn the_gate_task_gives_up_on_an_engine_that_never_becomes_ready_at_the_dea
         Phase::Degraded,
         "a managed engine that was given up on: degraded"
     );
-    // 半拉起的引擎停掉了，放弃之后不再重试（冻结）。
+    // 半拉起的引擎停掉了；手动启动仍按降级放行的契约回答。
     let launches = rig.fake.launches();
     if launches >= 1 {
         wait_for("the abandoned engine to be stopped", || {
@@ -2754,11 +2874,75 @@ async fn the_gate_task_gives_up_on_an_engine_that_never_becomes_ready_at_the_dea
         })
         .await;
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(rig.fake.launches(), launches, "no retry after giving up");
     assert_eq!(
         manager.start_upstream("omlx").await,
         Err(CommandError::RestartRequired)
+    );
+    // 放弃之后不冻结：每个半开间隔（这里 400 毫秒）在后台完整地重试一次。引擎仍然起不来时：状态一直是 `failed` +
+    // `startup_timeout`（不发布 `starting`、不抖动），不写日志，不计 `failure_count`，不进熔断窗口；每次重试半拉起的引擎都停掉。
+    let failures = {
+        let view = manager.views().remove("omlx").unwrap();
+        (view.failure_count, view.last_failure_at_ms)
+    };
+    let logs = h.log.lock().unwrap().len();
+    let deadline = Instant::now() + PATIENT;
+    while rig.fake.launches() < launches + 2 {
+        let view = h.health.view().upstreams[0].clone();
+        assert_eq!(
+            (view.state, view.reason),
+            (UpstreamState::Failed, Some(UpstreamReason::StartupTimeout)),
+            "a background retry does not flap the published state"
+        );
+        assert!(Instant::now() < deadline, "the background retry never ran");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let retried = rig.fake.launches();
+    for launch in 0..retried - 1 {
+        wait_for("every earlier half-started engine to be stopped", || {
+            !pid_alive(rig.pid(launch))
+        })
+        .await;
+    }
+    let view = manager.views().remove("omlx").unwrap();
+    assert_eq!((view.failure_count, view.last_failure_at_ms), failures);
+    assert!(
+        view.restart_required,
+        "still frozen for manual starts until it recovers"
+    );
+    // 每轮重试：一行「拉起引擎」，一行「后台重试（第 N 次）：仍未就绪」，没有别的。
+    let added = h.log.lock().unwrap()[logs..].to_vec();
+    let rounds: Vec<&String> = added
+        .iter()
+        .filter(|line| line.contains("后台重试（第"))
+        .collect();
+    assert!(!rounds.is_empty(), "{added:?}");
+    for (round, line) in rounds.iter().enumerate() {
+        assert!(
+            line.contains(&format!(
+                "后台重试（第 {} 次）：仍未就绪（startup_timeout）",
+                round + 1
+            )),
+            "{line}"
+        );
+    }
+    assert!(
+        added
+            .iter()
+            .all(|line| line.contains("后台重试（第") || line.contains("拉起引擎：")),
+        "{added:?}"
+    );
+    // 引擎能起来了：下一次重试就绪，补建 Supervisor（这里的 Router 没有它：无事可做）并解冻。
+    rig.fake.set_behavior(&Behavior::default());
+    wait_for("ready", || {
+        manager.views()["omlx"].state == UpstreamState::Ready
+    })
+    .await;
+    assert!(!manager.views()["omlx"].restart_required);
+    assert_eq!(h.health.view().phase, Phase::Ready);
+    assert_eq!(
+        manager.views()["omlx"].failure_count,
+        failures.0,
+        "recovering is not a failure either"
     );
     manager.shutdown(true).await;
 }
@@ -2796,13 +2980,22 @@ async fn giving_up_on_an_owned_engine_that_stopped_answering_stops_it_and_report
         outcome.degraded["omlx"].reason,
         Some(UpstreamReason::StartupTimeout)
     );
-    // 冻结的实例没有进程：不是引擎失效，没有退出码 5；也不再重试。
+    // 冻结的实例没有进程：不是引擎失效，没有退出码 5。
     assert!(
         tokio::time::timeout(Duration::from_millis(300), h.manager.engine_failed())
             .await
             .is_err()
     );
-    assert_eq!(rig.fake.launches(), 1, "no retry");
+    // 之后低频地在后台重试：引擎答话了就重新就绪（这里没有门控任务，没有 Supervisor 要补建）。
+    rig.fake.answer_normally();
+    let status = h.until_state(UpstreamState::Ready).await;
+    assert!(status.owned);
+    assert_eq!(
+        rig.fake.launches(),
+        2,
+        "one background retry, one new engine"
+    );
+    assert!(!h.manager.views()["omlx"].restart_required);
     h.manager.shutdown(true).await;
 }
 
@@ -3621,6 +3814,140 @@ async fn a_port_that_keeps_flip_flopping_between_unanswered_and_empty_gives_up_a
         "it did decide again, more than once: {:?}",
         h.log.lock().unwrap()
     );
+    h.manager.shutdown(true).await;
+}
+
+/// 端口上的监听者在一个启动超时里答不上来（`unavailable` + `startup_timeout`），或端口情况反复变化直到超时：不冻结，
+/// 每个半开间隔在后台重试一次；重试里又遇到同样的情况（以及 `port_in_use`）时保持原状态，不计失败、不刷重判日志，
+/// 每轮一行。监听者走了之后照常拉起、就绪。
+#[tokio::test]
+async fn an_unanswering_listener_is_retried_in_the_background_until_the_port_frees_up() {
+    use std::sync::atomic::AtomicBool;
+    let rig = Rig::new(&Behavior::default());
+    let squatting = Arc::new(AtomicBool::new(true));
+    let flip = Arc::new(AtomicBool::new(false));
+    let (squat, flipping) = (squatting.clone(), flip.clone());
+    // 先是一个一直答不上来的监听者；之后改成一会儿答不上来、一会儿空了（重判到超时）；再之后有个别的服务（`port_in_use`）；最后端口空了。
+    let script = ProbeScript::new(move |call| {
+        if call.keyed || !squat.load(Ordering::SeqCst) {
+            return None;
+        }
+        if flipping.load(Ordering::SeqCst) {
+            return Some(if call.index % 2 == 0 {
+                EngineProbe::Unavailable
+            } else {
+                EngineProbe::ConnectionRefused
+            });
+        }
+        Some(EngineProbe::Unavailable)
+    });
+    let mut timings = fast();
+    timings.startup_timeout = Duration::from_millis(700);
+    let h = Harness::start(
+        &rig,
+        ScriptedProbeBackend::new(default_backend(&rig), script.clone()),
+        Scripted::claiming(rig.port),
+        timings,
+        StopOnExit::Owned,
+    );
+    let first = h.until_state(UpstreamState::Unavailable).await;
+    assert_eq!(first.reason, Some(UpstreamReason::StartupTimeout));
+    h.manager.open_gate().unwrap();
+    let watch = |round: u32| {
+        let line = format!("后台重试（第 {round} 次）");
+        let h = &h;
+        async move {
+            let deadline = Instant::now() + PATIENT;
+            while !h.logged(&line) {
+                let view = h.view();
+                assert_eq!(
+                    (view.state, view.reason),
+                    (
+                        UpstreamState::Unavailable,
+                        Some(UpstreamReason::StartupTimeout)
+                    ),
+                    "no flapping while retrying in the background"
+                );
+                assert!(Instant::now() < deadline, "round {round} never ran");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    watch(2).await;
+    assert!(h.logged("后台重试（第 1 次）：仍未就绪（startup_timeout）"));
+    // 端口情况反复变化直到超时：后台重试里不逐次写「重新判断」。
+    flip.store(true, Ordering::SeqCst);
+    let redecisions = h.logged_count("重新判断（不算失败）");
+    watch(4).await;
+    assert!(
+        h.logged("端口上的情况反复变化，仍未就绪"),
+        "{:?}",
+        h.log.lock().unwrap()
+    );
+    assert_eq!(h.logged_count("重新判断（不算失败）"), redecisions);
+    assert_eq!(h.failures(), (0, None));
+    assert_eq!(rig.fake.launches(), 0);
+    assert!(h.manager.views()["omlx"].restart_required);
+    // 端口空了：下一次重试拉起自己的引擎，就绪并解冻。
+    squatting.store(false, Ordering::SeqCst);
+    let ready = tokio::time::timeout(PATIENT, h.until_state(UpstreamState::Ready))
+        .await
+        .unwrap();
+    assert!(ready.owned);
+    assert_eq!(rig.fake.launches(), 1);
+    assert!(!h.manager.views()["omlx"].restart_required);
+    assert_eq!(h.failures(), (0, None));
+    h.manager.shutdown(true).await;
+}
+
+/// 后台重试里遇到配置性的终态（不会自己好）：照旧发布它并停止重试。
+#[tokio::test]
+async fn a_configuration_failure_found_by_a_background_retry_stops_the_retries() {
+    use std::sync::atomic::AtomicBool;
+    let rig = Rig::new(&Behavior::default());
+    let squatting = Arc::new(AtomicBool::new(true));
+    let squat = squatting.clone();
+    let script = ProbeScript::new(move |call| {
+        (!call.keyed && squat.load(Ordering::SeqCst)).then_some(EngineProbe::Unavailable)
+    });
+    let mut timings = fast();
+    timings.startup_timeout = Duration::from_millis(700);
+    let backend = default_backend(&rig);
+    let h = Harness::start(
+        &rig,
+        ScriptedProbeBackend::new(backend.clone(), script.clone()),
+        Scripted::claiming(rig.port),
+        timings,
+        StopOnExit::Owned,
+    );
+    h.until_state(UpstreamState::Unavailable).await;
+    h.manager.open_gate().unwrap();
+    // 端口空了，但 iDoris 自己的 base 目录拿不到：`base_unavailable`，不会自己好。
+    *backend.refuse_launch.lock().unwrap() = true;
+    squatting.store(false, Ordering::SeqCst);
+    let status = tokio::time::timeout(
+        PATIENT,
+        h.until("a terminal configuration failure", |s| {
+            s.state == UpstreamState::Failed
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        status.reason,
+        Some(UpstreamReason::BaseUnavailable),
+        "{:?}",
+        h.log.lock().unwrap()
+    );
+    assert!(
+        h.logged("不会自己好，停止后台重试"),
+        "{:?}",
+        h.log.lock().unwrap()
+    );
+    let calls = script.calls();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(script.calls(), calls, "no more retries");
+    assert_eq!(rig.fake.launches(), 0);
     h.manager.shutdown(true).await;
 }
 

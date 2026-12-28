@@ -236,7 +236,7 @@ pub enum CommandError {
     NotOwned,
     /// 实例任务已经结束（管理器在停止）。
     Closed,
-    /// 降级放行时未就绪，手动启动仍需重启 iDoris。缺失的引擎后台恢复成功后解除。
+    /// 降级放行时未就绪，手动启动仍需重启 iDoris。缺失的、被放弃的引擎后台恢复成功后解除。
     RestartRequired,
 }
 
@@ -369,7 +369,7 @@ pub(super) struct Shared {
     /// 上游 id → 已经入队的命令的序号（从 1 起）：[`EngineManager::command`] 在**入队时**盖章，`Actor::restart_cover` 据此把
     /// 一次 `restart` 进行期间到达的 `restart` 并进它的结果里（IDORIS-CORE S6，Codex 预审 5）。
     enqueued: BTreeMap<String, AtomicU64>,
-    /// 降级放行时冻结的实例。缺失的引擎恢复后移出；增删都在 statuses 的锁内。
+    /// 降级放行时冻结的实例。缺失的、被放弃的引擎恢复后移出；增删都在 statuses 的锁内。
     degraded: Mutex<BTreeMap<String, ManagedFailure>>,
     /// 管理器启动的时刻：门控最晚等到这之后一个启动超时（[`EngineManager::gate_deadline`]）。
     started: Instant,
@@ -454,7 +454,7 @@ impl Shared {
         statuses.values().all(Status::is_settled)
     }
 
-    /// 这个实例仍冻结：不接受手动启动，只有缺失的引擎做后台重查。
+    /// 这个实例仍冻结：不接受手动启动，只有缺失的与被放弃的引擎做后台重查。
     pub fn is_frozen(&self, id: &str) -> bool {
         self.degraded
             .lock()
@@ -656,7 +656,7 @@ impl EngineManager {
     /// 门控放行：**在同一把锁里**确认所有实例仍然落定（[`Self::wait_all_settled`] 返回之后可能又变了：例如一个就绪的
     /// 引擎又失效了），是就把 `gate_open` 置位并返回放行的结果；不是返回 `None`，调用方回去再等。
     ///
-    /// 没就绪的实例进 [`GateOutcome::degraded`] 并冻结手动启动。只有缺失的引擎会后台重查，
+    /// 没就绪的实例进 [`GateOutcome::degraded`] 并冻结手动启动。只有缺失的与被放弃的引擎会后台重查，
     /// 就绪后解除冻结。放行后自有引擎的进程退出是退出码 5（[`Self::engine_failed`]）。
     pub fn open_gate(&self) -> Option<GateOutcome> {
         let statuses = self
@@ -688,8 +688,9 @@ impl EngineManager {
         Some(GateOutcome { degraded })
     }
 
-    /// 门控等不下去了（到了 [`Self::gate_deadline`]）：还没落定的实例放弃：停掉半拉起的引擎，报 `failed` +
-    /// `startup_timeout`，不再重试。等它们回答（至多 `stop_grace` 加一点余量）。已经落定的不动。
+    /// 门控等不下去了（到了 [`Self::gate_deadline`]）：还没落定的实例放弃本轮启动：停掉半拉起的引擎，报 `failed` +
+    /// `startup_timeout`，之后每 60 秒在后台低频重试（不计入熔断，就绪后补建 Supervisor）。等它们回答（至多 `stop_grace`
+    /// 加一点余量）。已经落定的不动。
     pub async fn give_up_unsettled(&self) {
         let unsettled: Vec<String> = {
             let statuses = self

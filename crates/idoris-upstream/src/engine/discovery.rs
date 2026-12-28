@@ -24,6 +24,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::codesign_cache;
 use super::fsutil::effective_uid;
 use super::inspect::{InspectError, run_tool};
 
@@ -91,6 +92,9 @@ pub struct DiscoveryPlan {
     /// 在 `search_dirs` 的每个目录里找哪些文件名。
     pub binary_names: Vec<String>,
     pub codesign: CodesignPolicy,
+    /// 签名校验结果的清单目录（[`super::codesign_cache`]，通常是 `<状态目录>/engines-codesign`）。给了就在完整校验通过后
+    /// 记下清单，之后 bundle 没变时跳过 `codesign --verify --strict`（`-d` 照做）；`None` 是每次都完整校验。
+    pub signature_cache_dir: Option<PathBuf>,
 }
 
 impl Default for DiscoveryPlan {
@@ -101,6 +105,7 @@ impl Default for DiscoveryPlan {
             search_dirs: Vec::new(),
             binary_names: Vec::new(),
             codesign: CodesignPolicy::Off,
+            signature_cache_dir: None,
         }
     }
 }
@@ -134,8 +139,11 @@ pub enum RejectReason {
     SymlinkEscape,
     /// 没有 `codesign` 工具。
     CodesignUnavailable,
-    /// `codesign --verify --strict` 不通过，或没能跑完；附 codesign 的第一行输出（已清洗截断）。
+    /// `codesign --verify --strict` 不通过，或没能跑起来；附 codesign 的第一行输出（已清洗截断）。
     CodesignFailed(String),
+    /// `codesign --verify` 或 `codesign -d` 在时限内没跑完（机器忙时校验约 4 万个文件会超时）：签名对不对**没有结论**，
+    /// 不是签名错误。候选照样不放行，调用方稍后整个重查（[`DiscoveryError::is_verify_timeout`]）。
+    CodesignTimedOut,
     /// 签名通过，但团队不是要求的那个（`None` = 没有 TeamIdentifier，例如 ad-hoc 签名）。
     TeamMismatch {
         found: Option<String>,
@@ -158,6 +166,7 @@ impl RejectReason {
             Self::SymlinkEscape => "symlink_escape",
             Self::CodesignUnavailable => "codesign_unavailable",
             Self::CodesignFailed(_) => "codesign_failed",
+            Self::CodesignTimedOut => "codesign_timed_out",
             Self::TeamMismatch { .. } => "team_mismatch",
         }
     }
@@ -181,9 +190,29 @@ pub enum DiscoveryError {
 
 impl DiscoveryError {
     /// `/health.upstreams[].reason`：`engine_not_found`。有候选被拒时同样是它（用户要处理的是同一件事：
-    /// 装一个合格的引擎），逐个原因在 [`DiscoveryError::Rejected`] 里，给日志与诊断。
+    /// 装一个合格的引擎），逐个原因在 [`DiscoveryError::Rejected`] 里，给日志与诊断。例外是签名校验超时
+    /// （[`Self::is_verify_timeout`]）：`engine_verify_timeout`（wire 1.5.0），引擎可能好好地装着，只是这次没校验完。
     pub fn reason_code(&self) -> &'static str {
-        "engine_not_found"
+        if self.is_verify_timeout() {
+            "engine_verify_timeout"
+        } else {
+            "engine_not_found"
+        }
+    }
+
+    /// 签名校验超时（[`RejectReason::CodesignTimedOut`]）是这次没找到合格引擎的**唯一**原因：每个被拒的候选都是「还没有结论」，
+    /// 重查可能通过。只要有一个候选给出了确定的失败（签名不对、团队不符、文件不合格……），就仍是 `engine_not_found`：
+    /// 用户要处理的是那个确定的问题，超时只留在拒绝明细里给日志看。
+    pub fn is_verify_timeout(&self) -> bool {
+        match self {
+            Self::NotFound => false,
+            Self::Rejected(rejections) => {
+                !rejections.is_empty()
+                    && rejections
+                        .iter()
+                        .all(|r| r.reason == RejectReason::CodesignTimedOut)
+            }
+        }
     }
 }
 
@@ -206,7 +235,7 @@ pub async fn discover_executable(
     if let Some(explicit) = explicit {
         // Explicit paths come from the launcher: no app-level signature check (that applies to
         // auto-discovered app bundles); the file checks in `file_rejection` still run on them.
-        return match check_candidate(explicit, ExecutableSource::Explicit, &plan.codesign).await {
+        return match check_candidate(explicit, ExecutableSource::Explicit, plan).await {
             Outcome::Accepted(executable) => Ok(executable),
             Outcome::Missing => Err(rejected_one(explicit, RejectReason::Missing)),
             Outcome::Rejected(reason) => Err(rejected_one(explicit, reason)),
@@ -225,7 +254,7 @@ pub async fn discover_executable(
         }
     }
     for (path, source) in candidates {
-        match check_candidate(&path, source, &plan.codesign).await {
+        match check_candidate(&path, source, plan).await {
             Outcome::Accepted(executable) => return Ok(executable),
             Outcome::Missing => {}
             Outcome::Rejected(reason) => rejections.push(Rejection { path, reason }),
@@ -245,11 +274,7 @@ fn rejected_one(path: &Path, reason: RejectReason) -> DiscoveryError {
     }])
 }
 
-async fn check_candidate(
-    path: &Path,
-    source: ExecutableSource,
-    codesign: &CodesignPolicy,
-) -> Outcome {
+async fn check_candidate(path: &Path, source: ExecutableSource, plan: &DiscoveryPlan) -> Outcome {
     if !path.is_absolute() {
         return Outcome::Rejected(RejectReason::NotAbsolute);
     }
@@ -280,8 +305,8 @@ async fn check_candidate(
     }
 
     let mut team_id = None;
-    if let (Some(bundle), CodesignPolicy::Verify(check)) = (&bundle, codesign) {
-        match verify_codesign(check, bundle).await {
+    if let (Some(bundle), CodesignPolicy::Verify(check)) = (&bundle, &plan.codesign) {
+        match verify_codesign(check, bundle, plan.signature_cache_dir.as_deref()).await {
             Ok(found) => team_id = Some(found),
             Err(reason) => return Outcome::Rejected(reason),
         }
@@ -330,22 +355,72 @@ fn file_rejection(canonical: &Path) -> Option<RejectReason> {
 }
 
 /// `codesign --verify --strict <bundle>`，再要求 `TeamIdentifier` 等于期望。返回读到的团队 id。
-async fn verify_codesign(check: &CodesignCheck, bundle: &Path) -> Result<String, RejectReason> {
+///
+/// 给了清单目录（`cache_dir`）时：先对 bundle 做一次 `lstat` 遍历（时限同 `check.timeout`，超时就是
+/// [`RejectReason::CodesignTimedOut`]），与上次完整校验通过时的清单完全一致就跳过 `--verify --strict`；`-d` 每次照做。
+/// 完整校验通过之后再遍历一次：超时同样是 [`RejectReason::CodesignTimedOut`]（不拉起）；两次一致才写清单（校验期间 bundle
+/// 被动过就不记）。威胁模型见 [`super::codesign_cache`]。
+async fn verify_codesign(
+    check: &CodesignCheck,
+    bundle: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<String, RejectReason> {
+    let slot = cache_dir.and_then(|dir| codesign_cache::Slot::new(dir, bundle));
+    let before = match &slot {
+        Some(_) => match codesign_cache::scan(bundle, check.timeout).await {
+            Ok(scan) => Some(scan),
+            Err(codesign_cache::ScanError::TimedOut) => return Err(RejectReason::CodesignTimedOut),
+            Err(codesign_cache::ScanError::Unusable) => None,
+        },
+        None => None,
+    };
+    let trusted = matches!((&slot, &before), (Some(slot), Some(scan)) if slot.matches(&check.tool, &check.team_id, scan));
+    let verdict = run_codesign(check, bundle, !trusted).await;
+    match (&verdict, slot, before) {
+        (Ok(_), Some(slot), Some(before)) if !trusted => {
+            match codesign_cache::scan(bundle, check.timeout).await {
+                Ok(after) if after == before => slot.store(&check.tool, &check.team_id, before),
+                Err(codesign_cache::ScanError::TimedOut) => {
+                    return Err(RejectReason::CodesignTimedOut);
+                }
+                Ok(_) | Err(codesign_cache::ScanError::Unusable) => {}
+            }
+        }
+        (
+            Err(RejectReason::CodesignFailed(_) | RejectReason::TeamMismatch { .. }),
+            Some(slot),
+            _,
+        ) => {
+            slot.forget();
+        }
+        _ => {}
+    }
+    verdict
+}
+
+/// `verify` 为真时先 `codesign --verify --strict`；之后总是 `codesign -d` 读团队。
+async fn run_codesign(
+    check: &CodesignCheck,
+    bundle: &Path,
+    verify: bool,
+) -> Result<String, RejectReason> {
     let failed = |error: InspectError| match error {
         InspectError::ToolMissing => RejectReason::CodesignUnavailable,
-        InspectError::TimedOut => RejectReason::CodesignFailed("codesign timed out".to_owned()),
+        InspectError::TimedOut => RejectReason::CodesignTimedOut,
         InspectError::NoAnswer => {
             RejectReason::CodesignFailed("codesign could not be run".to_owned())
         }
     };
     let bundle = bundle.as_os_str().to_owned();
 
-    let verify_args = ["--verify".into(), "--strict".into(), bundle.clone()];
-    let verified = run_tool(&check.tool, &verify_args, check.timeout)
-        .await
-        .map_err(failed)?;
-    if verified.code != Some(0) {
-        return Err(RejectReason::CodesignFailed(summarize(&verified.stderr)));
+    if verify {
+        let verify_args = ["--verify".into(), "--strict".into(), bundle.clone()];
+        let verified = run_tool(&check.tool, &verify_args, check.timeout)
+            .await
+            .map_err(failed)?;
+        if verified.code != Some(0) {
+            return Err(RejectReason::CodesignFailed(summarize(&verified.stderr)));
+        }
     }
 
     // `codesign -d` 把说明写到 stderr。
@@ -759,10 +834,296 @@ mod tests {
             team_id: TEAM.into(),
             timeout: Duration::from_millis(200),
         });
-        assert!(matches!(
-            find(&cfg).await.unwrap_err(),
-            DiscoveryError::Rejected(r) if matches!(&r[0].reason, RejectReason::CodesignFailed(m) if m.contains("timed out"))
+        let error = find(&cfg).await.unwrap_err();
+        assert_eq!(
+            error,
+            DiscoveryError::Rejected(vec![Rejection {
+                path: app.clone(),
+                reason: RejectReason::CodesignTimedOut
+            }])
+        );
+        assert!(error.is_verify_timeout());
+        assert_eq!(error.reason_code(), "engine_verify_timeout");
+    }
+
+    #[tokio::test]
+    async fn only_a_timed_out_signature_check_is_a_verify_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app_cli(root.path(), "Engine", 0o755);
+        let tools = root.path().join("tools");
+        let mut cfg = config(vec![app.clone()]);
+
+        // `codesign -d` timing out after `--verify` passed is the same: no verdict yet.
+        let slow_describe = tools.join("slow-describe");
+        script(
+            &slow_describe,
+            "case \"$1\" in --verify) exit 0;; *) sleep 30;; esac",
+            0o755,
+        );
+        // Long enough that `--verify` itself never times out under load (that would pass this check for the wrong reason).
+        cfg.codesign = CodesignPolicy::Verify(CodesignCheck {
+            tool: slow_describe,
+            team_id: TEAM.into(),
+            timeout: Duration::from_secs(3),
+        });
+        let error = find(&cfg).await.unwrap_err();
+        assert!(error.is_verify_timeout(), "{error:?}");
+        assert_eq!(error.reason_code(), "engine_verify_timeout");
+
+        // A real verdict keeps the old reason: a bad signature, a wrong team, a missing tool, nothing installed.
+        for check in [
+            fake_codesign(&tools.join("bad"), 3, "TeamIdentifier=TEAM12345A"),
+            fake_codesign(&tools.join("other"), 0, "TeamIdentifier=OTHERTEAM1"),
+            CodesignCheck {
+                tool: root.path().join("no-such-codesign"),
+                ..fake_codesign(&tools.join("unused"), 0, "TeamIdentifier=TEAM12345A")
+            },
+        ] {
+            cfg.codesign = CodesignPolicy::Verify(check);
+            let error = find(&cfg).await.unwrap_err();
+            assert!(!error.is_verify_timeout(), "{error:?}");
+            assert_eq!(error.reason_code(), "engine_not_found");
+        }
+        assert!(!DiscoveryError::NotFound.is_verify_timeout());
+        assert_eq!(DiscoveryError::NotFound.reason_code(), "engine_not_found");
+    }
+
+    /// A `codesign` that records every call (`$1`) in `<tool>.calls` and always passes for [`TEAM`].
+    fn counting_codesign(dir: &Path, timeout: Duration) -> CodesignCheck {
+        let tool = dir.join("codesign");
+        script(
+            &tool,
+            "echo \"$1\" >> \"$0.calls\"\ncase \"$1\" in -d) echo 'TeamIdentifier=TEAM12345A' >&2;; esac\nexit 0",
+            0o755,
+        );
+        CodesignCheck {
+            tool,
+            team_id: TEAM.to_owned(),
+            timeout,
+        }
+    }
+
+    fn calls(check: &CodesignCheck) -> Vec<String> {
+        std::fs::read_to_string(check.tool.with_extension("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn manifests(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    /// A cached plan: the app at `<root>/Engine.app` with a counting `codesign`, manifests under `<root>/cache`.
+    fn cached(root: &Path) -> (DiscoveryPlan, CodesignCheck, PathBuf) {
+        let app = app_cli(root, "Engine", 0o755);
+        std::fs::write(root.join("Engine.app/Contents/Info.plist"), "plist").unwrap();
+        std::fs::create_dir_all(root.join("Engine.app/Contents/Resources/lib")).unwrap();
+        std::fs::write(
+            root.join("Engine.app/Contents/Resources/lib/a.py"),
+            "print(1)",
+        )
+        .unwrap();
+        let check = counting_codesign(&root.join("tools"), Duration::from_secs(60));
+        let mut plan = config(vec![app]);
+        plan.codesign = CodesignPolicy::Verify(check.clone());
+        plan.signature_cache_dir = Some(root.join("cache"));
+        (plan, check, root.join("Engine.app"))
+    }
+
+    #[tokio::test]
+    async fn a_verified_bundle_is_remembered_and_then_only_its_team_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let (plan, check, _) = cached(root.path());
+
+        let found = find(&plan).await.unwrap();
+        assert_eq!(found.team_id.as_deref(), Some(TEAM));
+        assert_eq!(calls(&check), ["--verify", "-d"]);
+        let written = manifests(&root.path().join("cache"));
+        assert_eq!(written.len(), 1, "{written:?}");
+        let meta = std::fs::symlink_metadata(&written[0]).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::symlink_metadata(root.path().join("cache"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Same process (the in-memory copy, still compared against a fresh walk) and a fresh process (the file).
+        find(&plan).await.unwrap();
+        assert_eq!(calls(&check), ["--verify", "-d", "-d"]);
+        codesign_cache::forget_memory_for_tests();
+        find(&plan).await.unwrap();
+        assert_eq!(calls(&check), ["--verify", "-d", "-d", "-d"]);
+    }
+
+    #[tokio::test]
+    async fn any_change_to_the_bundle_brings_back_the_full_check() {
+        let root = tempfile::tempdir().unwrap();
+        let (plan, check, bundle) = cached(root.path());
+        find(&plan).await.unwrap();
+        let lib = bundle.join("Contents/Resources/lib");
+        type Change<'a> = (&'a str, Box<dyn Fn() + 'a>);
+        let changes: Vec<Change<'_>> = vec![
+            // Same length, different bytes.
+            (
+                "content",
+                Box::new(|| std::fs::write(lib.join("a.py"), "print(2)").unwrap()),
+            ),
+            (
+                "a new file",
+                Box::new(|| std::fs::write(lib.join("b.py"), "x").unwrap()),
+            ),
+            (
+                "a deleted file",
+                Box::new(|| std::fs::remove_file(lib.join("b.py")).unwrap()),
+            ),
+            (
+                "permissions",
+                Box::new(|| {
+                    std::fs::set_permissions(
+                        lib.join("a.py"),
+                        std::fs::Permissions::from_mode(0o600),
+                    )
+                    .unwrap()
+                }),
+            ),
+        ];
+        for (what, change) in changes {
+            change();
+            let before = calls(&check).len();
+            find(&plan).await.unwrap();
+            assert_eq!(calls(&check)[before..], ["--verify", "-d"], "after {what}");
+            // Re-recorded: unchanged now, so only the team is read.
+            find(&plan).await.unwrap();
+            assert_eq!(calls(&check)[before + 2..], ["-d"], "after {what}, again");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_or_loosely_permitted_manifest_is_no_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let (plan, check, _) = cached(root.path());
+        find(&plan).await.unwrap();
+        let manifest = manifests(&root.path().join("cache")).remove(0);
+
+        codesign_cache::forget_memory_for_tests();
+        std::fs::write(&manifest, "{not json").unwrap();
+        find(&plan).await.unwrap();
+        assert_eq!(calls(&check), ["--verify", "-d", "--verify", "-d"]);
+
+        codesign_cache::forget_memory_for_tests();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        find(&plan).await.unwrap();
+        assert_eq!(calls(&check).len(), 6, "{:?}", calls(&check));
+        assert_eq!(calls(&check)[4], "--verify");
+        // Rewritten private.
+        let meta = std::fs::symlink_metadata(&manifest).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        // A manifest from another format version is ignored too.
+        codesign_cache::forget_memory_for_tests();
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, text.replacen("\"format\":1", "\"format\":2", 1)).unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        find(&plan).await.unwrap();
+        assert_eq!(calls(&check)[6], "--verify");
+    }
+
+    #[tokio::test]
+    async fn a_second_walk_that_times_out_is_no_verdict() {
+        let root = tempfile::tempdir().unwrap();
+        let (plan, check, bundle) = cached(root.path());
+        let canonical = std::fs::canonicalize(&bundle).unwrap();
+        // The walk after a passing full check runs out of time: no verdict, nothing launched, nothing remembered.
+        codesign_cache::time_out_scan_after(&canonical, 1);
+        let error = find(&plan).await.unwrap_err();
+        assert!(error.is_verify_timeout(), "{error:?}");
+        assert_eq!(calls(&check), ["--verify", "-d"]);
+        assert!(manifests(&root.path().join("cache")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_walk_that_runs_out_of_time_is_a_verify_timeout_and_runs_no_codesign() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut plan, check, _) = cached(root.path());
+        let mut quick = check.clone();
+        quick.timeout = Duration::ZERO;
+        plan.codesign = CodesignPolicy::Verify(quick);
+        let error = find(&plan).await.unwrap_err();
+        assert!(error.is_verify_timeout(), "{error:?}");
+        assert_eq!(error.reason_code(), "engine_verify_timeout");
+        assert!(calls(&check).is_empty());
+        assert!(manifests(&root.path().join("cache")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_signature_is_never_remembered() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut plan, _, _) = cached(root.path());
+        plan.codesign = CodesignPolicy::Verify(fake_codesign(
+            &root.path().join("bad"),
+            0,
+            "TeamIdentifier=OTHERTEAM1",
         ));
+        assert!(find(&plan).await.is_err());
+        assert!(manifests(&root.path().join("cache")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_definite_failure_on_one_candidate_outweighs_a_timeout_on_another() {
+        let root = tempfile::tempdir().unwrap();
+        let first = app_cli(&root.path().join("system"), "Engine", 0o755);
+        let second = app_cli(&root.path().join("user"), "Engine", 0o755);
+        // `--verify` hangs for the first bundle and fails for the second.
+        let tool = root.path().join("tools/codesign");
+        script(
+            &tool,
+            &format!(
+                "case \"$3\" in {}*) exec sleep 30;; esac\necho 'bundle: invalid signature' >&2\nexit 1",
+                std::fs::canonicalize(root.path().join("system"))
+                    .unwrap()
+                    .display()
+            ),
+            0o755,
+        );
+        let mut plan = config(vec![first, second]);
+        plan.codesign = CodesignPolicy::Verify(CodesignCheck {
+            tool,
+            team_id: TEAM.into(),
+            // The failing candidate must answer inside the limit even under load.
+            timeout: Duration::from_secs(3),
+        });
+        let error = find(&plan).await.unwrap_err();
+        let DiscoveryError::Rejected(rejections) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(rejections[0].reason, RejectReason::CodesignTimedOut);
+        assert!(matches!(
+            rejections[1].reason,
+            RejectReason::CodesignFailed(_)
+        ));
+        assert!(!error.is_verify_timeout());
+        assert_eq!(error.reason_code(), "engine_not_found");
+
+        // Both timed out: no verdict from either.
+        let both = DiscoveryError::Rejected(vec![
+            Rejection {
+                path: "/a".into(),
+                reason: RejectReason::CodesignTimedOut,
+            },
+            Rejection {
+                path: "/b".into(),
+                reason: RejectReason::CodesignTimedOut,
+            },
+        ]);
+        assert!(both.is_verify_timeout());
     }
 
     #[tokio::test]
