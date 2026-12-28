@@ -249,6 +249,12 @@ impl RuntimeRegistry {
         .map_err(BackendError::internal)?
         .ok_or_else(|| BackendError::internal("missing deferred Supervisor"))?;
         let bound = BoundSupervisor::new(&slot.card, handle);
+        // The slot is taken even when the startup sample below fails, on purpose: a failed sample has
+        // already charged the shared capacity ledger under this runtime id (growth blocked for unknown
+        // residency), and only this Supervisor can release that charge. From then on `get` returns it,
+        // so the engine actor's next recovery attempt takes the ordinary reset path (`engine_replaced`
+        // with a fresh sample, which clears the latched error) instead of calling this again; a
+        // second spawn would leave the first one's charge stranded.
         slot.bound
             .set(bound.clone())
             .map_err(|_| BackendError::internal("duplicate deferred Supervisor"))?;

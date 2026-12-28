@@ -13,7 +13,9 @@
 //!    引擎可能正处于加载中，对自己拥有的引擎：杀整组、确认消失、清围栏、重拉；没封印的记录（启动途中被杀）：停掉重拉。
 //! 2. 探测 endpoint：就绪 = 外部引擎，`owned=false`，**iDoris 永远不给它发信号**；要鉴权而没有可用 key = `unavailable` +
 //!    `auth_required`（或 `auth_failed`），**不再拉起第二个**；形状不符 = `failed` + `port_in_use`；连接被拒 = 没有引擎。
-//! 3. 发现并校验可执行文件：找不到 = `absent` + `engine_not_found`，iDoris 本身继续服务。
+//! 3. 发现并校验可执行文件：找不到 = `absent` + `engine_not_found`，iDoris 本身继续服务。签名校验（`codesign --verify` 或
+//!    `-d`）超时 = `absent` + `engine_verify_timeout`（wire 1.5.0）：还没有结论，不是签名错误，同样低频重查；签名真的不对仍是
+//!    `engine_not_found`。
 //! 4. 拉起并等就绪：每次拉起都准备 iDoris 自己的 base（`<状态目录>/omlx-base`，拿不到 = `base_unavailable`），**每次**重新取
 //!    S4 的 `managed_models_dir()`，并传内存护栏（有额度 `--memory-guard-gb`，没有额度 `--memory-guard balanced`）与 `--model-dir`
 //!    （oMLX 把它们落盘，不传就沿用旧值）。
@@ -60,8 +62,11 @@
 //! （[`GateOutcome`]）：路由到它的请求直接 503 带原因，别的卡正常，`/health.phase` 是 `degraded`。等待有上限：到了
 //! [`EngineManager::gate_deadline`]（管理器启动之后一个启动超时）还没落定的引擎**算作落定**——放弃它（`failed` +
 //! `startup_timeout`），不等熔断（熔断最坏要近 10 分钟）。降级放行后，没就绪的引擎不接受手动启动。
-//! `absent` 是自动恢复的例外：每 60 秒重走启动决策，仍然缺失时保持原状态，不计失败。引擎通过检查后补建
-//! Supervisor，首次采样成功才发布 `ready` 并解除冻结。其他降级原因仍需重启 iDoris。
+//! 两种自动恢复的例外：`absent`（`engine_not_found`、`engine_verify_timeout`）与被放弃的 `failed` + `startup_timeout`。
+//! 它们每 60 秒完整地重走一次启动决策（所有权、端口、可执行文件与签名，一项不跳过），仍然不行时保持原状态与原因：
+//! 不发布 `starting`、不写日志、不进熔断窗口、不计 `failure_count`；被放弃的引擎每次重试起不来，半拉起的进程都先停掉
+//! 再回到 `failed` + `startup_timeout`。引擎通过检查后补建 Supervisor，首次采样成功才发布 `ready` 并解除冻结。
+//! 其他降级原因（配置性失败、熔断、`unavailable`）仍需重启 iDoris。
 //!
 //! # 门控放行之后的命令与 Supervisor 的账本（S6，规范 §2.11.4、勘误十）
 //!

@@ -53,6 +53,7 @@
 //! 全部只在 unix 上编译。取别的进程的身份用 `ps` / `lsof` 子进程（workspace 禁 unsafe，设计稿风险 R5），见 `inspect.rs`；唯一的例外
 //! 是每个请求的监听者确认（要便宜：不起子进程），它用 `idoris-sockprobe`（libproc、`/proc`），见 `guard.rs`。
 
+mod codesign_cache;
 mod discovery;
 mod fsutil;
 mod guard;
@@ -69,6 +70,7 @@ mod record;
 mod state;
 mod version;
 
+pub use codesign_cache::SIGNATURE_CACHE_DIR;
 pub use discovery::{
     CODESIGN_TOOL, CodesignCheck, CodesignPolicy, DiscoveryError, DiscoveryPlan, EngineExecutable,
     ExecutableSource, RejectReason, Rejection, discover_executable,

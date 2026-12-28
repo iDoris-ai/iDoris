@@ -558,6 +558,153 @@ async fn an_engine_that_never_becomes_ready_is_given_up_at_the_deadline_and_the_
     world.stop().await;
 }
 
+/// 门控到点放弃的引擎（`failed` + `startup_timeout`）不再冻结：每个半开间隔在后台重试，起不来时状态不抖动；引擎能起来之后
+/// 补建 Supervisor，同一个 Router 里的聊天恢复。
+#[tokio::test]
+async fn an_engine_given_up_at_the_deadline_recovers_in_the_background_through_the_same_router() {
+    // 生产建表路径的加载围栏取自进程环境。在隔离的测试进程内跑，不碰用户的状态目录。
+    use child_guard::SpawnGuarded;
+    const CHILD: &str = "IDORIS_TEST_GIVEN_UP_RECOVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "an_engine_given_up_at_the_deadline_recovers_in_the_background_through_the_same_router",
+            ])
+            .env(CHILD, "1")
+            .spawn_guarded()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    let mut timings = fast();
+    timings.startup_timeout = Duration::from_millis(1500);
+    timings.crash_limit = 50;
+    let world = World::start(
+        Engine::Fake(Behavior {
+            never_listen: true,
+            stateful_models: true,
+            ..Behavior::default()
+        }),
+        timings,
+    )
+    .await;
+    world.wait_open().await;
+    assert_degraded_open(&world, "failed", "startup_timeout").await;
+    let failures = world.manager.views()["omlx"].failure_count;
+    let fake = world.fake.as_ref().unwrap();
+    // 引擎仍然起不来：后台至少又重试了一次，`/health` 一直是 `failed` + `startup_timeout`。
+    let launches = fake.launches();
+    let deadline = Instant::now() + PATIENT;
+    while fake.launches() < launches + 1 {
+        let health = world.health().await;
+        let omlx = upstream_entry(&health, "omlx");
+        assert_eq!(omlx["state"], "failed", "{omlx}");
+        assert_eq!(omlx["reason"], "startup_timeout", "{omlx}");
+        assert!(Instant::now() < deadline, "no background retry");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        world.chat("idoris/fast").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // 引擎能起来了：下一次重试就绪，Supervisor 补建并采样成功之后才放行聊天。
+    fake.set_behavior(&Behavior {
+        stateful_models: true,
+        ..Behavior::default()
+    });
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for("ready", || world.health.managed_failure("omlx").is_none()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(world.health().await["phase"], "ready");
+    let (status, _, body) = world.chat("idoris/fast").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !world.manager.views()["omlx"].restart_required,
+        "recovered: no longer frozen"
+    );
+    assert_eq!(
+        world.manager.views()["omlx"].failure_count,
+        failures,
+        "background retries are not failures"
+    );
+    world.stop().await;
+}
+
+/// 恢复时补建的 Supervisor 首次采样失败了一次（引擎答话了，`/api/status` 却 500）：引擎停掉、稍后再试。下一次重试对这个已有的
+/// Supervisor 做复位（带采样，清掉粘滞的错误），不再新建第二个，所以不会卡在「重复的 Supervisor」上；引擎真的好了就放行聊天。
+/// 失败次数不变。
+#[tokio::test]
+async fn a_failed_first_sample_during_recovery_does_not_wedge_the_deferred_supervisor() {
+    use child_guard::SpawnGuarded;
+    const CHILD: &str = "IDORIS_TEST_FAILED_SAMPLE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_failed_first_sample_during_recovery_does_not_wedge_the_deferred_supervisor",
+            ])
+            .env(CHILD, "1")
+            .spawn_guarded()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    let mut timings = fast();
+    timings.startup_timeout = Duration::from_millis(1500);
+    timings.crash_limit = 50;
+    let world = World::start(
+        Engine::Fake(Behavior {
+            never_listen: true,
+            stateful_models: true,
+            ..Behavior::default()
+        }),
+        timings,
+    )
+    .await;
+    world.wait_open().await;
+    assert_degraded_open(&world, "failed", "startup_timeout").await;
+    let failures = world.manager.views()["omlx"].failure_count;
+    let fake = world.fake.as_ref().unwrap();
+    // 下一次拉起的引擎答 `/v1/models`，但 Supervisor 的采样（`/api/status`）失败。
+    fake.set_behavior(&Behavior {
+        stateful_models: true,
+        api_status_fails_from_launch: Some(0),
+        ..Behavior::default()
+    });
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for("a failed sample", || fake.requests_of("/api/status") != 0),
+    )
+    .await
+    .unwrap();
+    assert_ne!(world.health().await["phase"], "ready");
+    // 引擎好了：下一次重试补建 Supervisor 并放行。
+    fake.set_behavior(&Behavior {
+        stateful_models: true,
+        ..Behavior::default()
+    });
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for("ready", || world.health.managed_failure("omlx").is_none()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(world.health().await["phase"], "ready");
+    let (status, _, body) = world.chat("idoris/fast").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let view = world.manager.views()["omlx"].clone();
+    assert!(!view.restart_required);
+    assert_eq!(
+        view.failure_count, failures,
+        "background retries are not failures"
+    );
+    world.stop().await;
+}
+
 #[tokio::test]
 async fn a_failure_without_a_stable_reason_code_answers_with_the_existing_supervisor_unavailable() {
     // 模型目录取不到：配置性的终局失败，`/health` 里没有 `reason`（规范没有给它原因码）：请求仍然直接 503，用这条路径上已有的

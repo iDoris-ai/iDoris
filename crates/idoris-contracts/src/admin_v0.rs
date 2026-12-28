@@ -365,6 +365,10 @@ pub enum AdminUpstreamReason {
     BudgetZero,
     BaseUnavailable,
     StartupLatched,
+    /// wire 1.5.0: the executable is there but its signature check timed out (no verdict yet); paired
+    /// with `absent`, re-checked about once a minute. Appended last so every earlier value keeps its
+    /// schema position.
+    EngineVerifyTimeout,
 }
 
 impl AdminUpstreamState {
@@ -396,6 +400,7 @@ impl AdminUpstreamReason {
             Self::BudgetZero => "budget_zero",
             Self::BaseUnavailable => "base_unavailable",
             Self::StartupLatched => "startup_latched",
+            Self::EngineVerifyTimeout => "engine_verify_timeout",
         }
     }
 }
@@ -423,6 +428,7 @@ pub const ADMIN_UPSTREAM_REASON_VALUES: &[AdminUpstreamReason] = &[
     AdminUpstreamReason::BudgetZero,
     AdminUpstreamReason::BaseUnavailable,
     AdminUpstreamReason::StartupLatched,
+    AdminUpstreamReason::EngineVerifyTimeout,
 ];
 
 /// A field that may be absent but, when present, must not be `null` (JSON Schema `enum`/`integer`
@@ -602,6 +608,7 @@ mod tests {
             AdminUpstreamReason::BudgetZero => 7,
             AdminUpstreamReason::BaseUnavailable => 8,
             AdminUpstreamReason::StartupLatched => 9,
+            AdminUpstreamReason::EngineVerifyTimeout => 10,
         }
     }
 
@@ -614,7 +621,7 @@ mod tests {
         for (position, reason) in ADMIN_UPSTREAM_REASON_VALUES.iter().enumerate() {
             assert_eq!(reason_position(*reason), position);
         }
-        assert_eq!(ADMIN_UPSTREAM_REASON_VALUES.len(), 10);
+        assert_eq!(ADMIN_UPSTREAM_REASON_VALUES.len(), 11);
     }
 
     #[test]

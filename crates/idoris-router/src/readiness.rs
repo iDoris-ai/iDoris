@@ -111,6 +111,7 @@ impl UpstreamReason {
             Self::BudgetZero => "budget_zero",
             Self::BaseUnavailable => "base_unavailable",
             Self::StartupLatched => "startup_latched",
+            Self::EngineVerifyTimeout => "engine_verify_timeout",
         }
     }
 }
@@ -131,6 +132,9 @@ pub enum UpstreamReason {
     /// iDoris 自己的 oMLX base 目录建不出来或核对不过（规范 §2.7.6）。
     BaseUnavailable,
     StartupLatched,
+    /// 可执行文件在，但签名校验超时（机器忙时 `codesign --verify --strict` 跑不完）：还没有结论，与 `absent` 配对，
+    /// 低频重查（wire 1.5.0）。
+    EngineVerifyTimeout,
 }
 
 /// 门控降级放行时没有就绪的托管上游（接口规范 §2.7.6，勘误六）：路由到它的请求不碰引擎，直接 503，原因码取自 `reason`
@@ -203,7 +207,8 @@ pub enum GateState {
 }
 
 /// 上游处于终态（`absent`、`failed`、`unavailable`、`stopped`）：此刻没有在往就绪走，要等外部变化（用户装好引擎、外部
-/// 引擎自己恢复）、半开重试或显式 `start` 才会回到就绪（门控降级放行之后，没就绪的托管引擎冻结，只有重启 iDoris 才会）。
+/// 引擎自己恢复）、后台重试或显式 `start` 才会回到就绪。门控降级放行之后：`absent`（`engine_not_found`、`engine_verify_timeout`）
+/// 与 `failed`/`unavailable` + `startup_timeout` 约每 60 秒后台重试，好了自动回到就绪；熔断与配置性的失败冻结，只有重启 iDoris 才会。
 /// 托管上游处于终态是它「落定」的失败，不拖住门控（接口规范 §2.7.6，勘误六）；`phase` 是 `degraded`（规范 §2.11.1）。
 fn is_terminal(state: UpstreamState) -> bool {
     matches!(
@@ -1419,6 +1424,7 @@ mod tests {
             (UpstreamReason::BudgetZero, "budget_zero"),
             (UpstreamReason::BaseUnavailable, "base_unavailable"),
             (UpstreamReason::StartupLatched, "startup_latched"),
+            (UpstreamReason::EngineVerifyTimeout, "engine_verify_timeout"),
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), json!(expected));
             assert_eq!(

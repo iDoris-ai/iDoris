@@ -4803,9 +4803,9 @@ mod tests {
             assert_eq!(json["status"], "ok", "{phase}");
             assert_eq!(json["service"], "idoris");
             assert_eq!(json["contract_version"], idoris_contracts::CONTRACT_VERSION);
-            // 故意写死字面量（同 TS 的 health-identity 测试）：当前版本号是 1.4.0；
+            // 故意写死字面量（同 TS 的 health-identity 测试）：当前版本号是 1.5.0；
             // 谁改了常量，这里会失败。
-            assert_eq!(json["contract_version"], "1.4.0");
+            assert_eq!(json["contract_version"], "1.5.0");
             assert!(json["version"].is_string());
             assert!(json["instance_id"].is_string());
             assert_eq!(json["components"], 0);

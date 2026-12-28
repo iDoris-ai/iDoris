@@ -158,6 +158,7 @@ fn reason_wire(reason: UpstreamReason) -> AdminUpstreamReason {
         UpstreamReason::BudgetZero => AdminUpstreamReason::BudgetZero,
         UpstreamReason::BaseUnavailable => AdminUpstreamReason::BaseUnavailable,
         UpstreamReason::StartupLatched => AdminUpstreamReason::StartupLatched,
+        UpstreamReason::EngineVerifyTimeout => AdminUpstreamReason::EngineVerifyTimeout,
     }
 }
 
@@ -1231,6 +1232,7 @@ mod tests {
             BudgetZero,
             BaseUnavailable,
             StartupLatched,
+            EngineVerifyTimeout,
         ] {
             assert_eq!(reason_wire(reason).as_str(), reason.as_str());
         }

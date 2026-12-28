@@ -31,10 +31,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use idoris_upstream::engine::{
-    DiscoveryPlan, EngineError, EngineInstance, EngineKey, EngineKind, EngineLaunch,
-    EngineLaunchSpec, EngineProbe, EngineRecipe, ExecutableSource, IdentityVerdict, InspectError,
-    LaunchError, LaunchInput, LaunchPlan, MismatchReason, OwnedEngine, OwnershipRecord, PidState,
-    ProcessInspector, ReadyPolicy, Recovery, StopOnExit, SystemInspector, UnreadableReason,
+    CodesignCheck, CodesignPolicy, DiscoveryError, DiscoveryPlan, EngineError, EngineInstance,
+    EngineKey, EngineKind, EngineLaunch, EngineLaunchSpec, EngineProbe, EngineRecipe,
+    ExecutableSource, IdentityVerdict, InspectError, LaunchError, LaunchInput, LaunchPlan,
+    MismatchReason, OwnedEngine, OwnershipRecord, PidState, ProcessInspector, ReadyPolicy,
+    Recovery, RejectReason, StopOnExit, SystemInspector, UnreadableReason, discover_executable,
     probe_http, recorded_ports, verify_identity,
 };
 use idoris_upstream::omlx::engine::{OmlxRecipe, base_path_in, prepare_base_dir};
@@ -2116,4 +2117,58 @@ async fn a_recipe_from_outside_the_crate_discovers_through_the_explicit_path_inp
     let not_executable = rig.work.path().join("plain.txt");
     std::fs::write(&not_executable, "x").unwrap();
     assert!(engine.discover(Some(&not_executable)).await.is_err());
+}
+
+/// 签名校验超时（机器忙时 `codesign --verify --strict` 跑不完）是「还没有结论」：原因码是 `engine_verify_timeout`，
+/// 不是 `engine_not_found`；同一个 app 下次校验跑完了就照常通过。真的签名错误仍是 `engine_not_found`。
+#[tokio::test]
+async fn a_timed_out_signature_check_is_retryable_and_passes_once_codesign_finishes() {
+    let rig = Rig::new();
+    let app = rig.work.path().join("Engine.app/Contents/MacOS/engine-cli");
+    std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+    std::fs::write(&app, "#!/bin/sh\necho 1\n").unwrap();
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // 一个 `codesign` 替身：`slow` 标记存在时一直不答（超时）；`bad` 标记存在时 `--verify` 失败；否则通过、报期望的团队。
+    let slow = rig.work.path().join("codesign.slow");
+    let bad = rig.work.path().join("codesign.bad");
+    let tool = rig.script(
+        "codesign",
+        &format!(
+            "[ -e '{}' ] && exec sleep 30\ncase \"$1\" in --verify) [ -e '{}' ] && {{ echo 'bundle: invalid signature' >&2; exit 1; }}; exit 0;; -d) echo 'TeamIdentifier=TEAM12345A' >&2; exit 0;; esac",
+            slow.display(),
+            bad.display()
+        ),
+    );
+    // 时限只在要它超时的那一步收紧：macOS 首次执行新写的文件要排队（每个约 0.2 秒），紧的时限在负载下会误超时。
+    let plan = |timeout: Duration| DiscoveryPlan {
+        app_executables: vec![app.clone()],
+        codesign: CodesignPolicy::Verify(CodesignCheck {
+            tool: tool.clone(),
+            team_id: "TEAM12345A".into(),
+            timeout,
+        }),
+        ..DiscoveryPlan::default()
+    };
+
+    std::fs::write(&slow, "").unwrap();
+    let error = discover_executable(&plan(Duration::from_millis(300)), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason_code(), "engine_verify_timeout");
+    assert!(
+        matches!(&error, DiscoveryError::Rejected(r) if r[0].reason == RejectReason::CodesignTimedOut),
+        "{error:?}"
+    );
+
+    // 机器闲下来：同一个 app、同样完整的校验，这次通过。
+    std::fs::remove_file(&slow).unwrap();
+    let plan = plan(Duration::from_secs(60));
+    let found = discover_executable(&plan, None).await.unwrap();
+    assert_eq!(found.team_id.as_deref(), Some("TEAM12345A"));
+
+    // 签名真的不对：原样拒绝，原因码不变。
+    std::fs::write(&bad, "").unwrap();
+    let error = discover_executable(&plan, None).await.unwrap_err();
+    assert!(!error.is_verify_timeout(), "{error:?}");
+    assert_eq!(error.reason_code(), "engine_not_found");
 }

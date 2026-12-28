@@ -39,6 +39,13 @@ pub trait EngineBackend: Send + Sync + std::fmt::Debug {
     /// 只用来探测、发现可执行文件、认回孤儿的配方：不需要准备任何目录，不能用来拉起。
     fn probe_recipe(&self) -> Arc<dyn EngineRecipe>;
 
+    /// 启动决策里发现、校验可执行文件用的配方。缺省同 [`Self::probe_recipe`]；能缓存签名校验结果的引擎在这里把清单目录
+    /// （`<状态目录>/engines-codesign`）交给配方。
+    fn discovery_recipe(&self, state_dir: &Path) -> Arc<dyn EngineRecipe> {
+        let _ = state_dir;
+        self.probe_recipe()
+    }
+
     /// 一次拉起用的配方。**每次尝试都重新调用**：重新取最新的模型目录，核对并建好这种引擎自己的私有目录
     /// （oMLX：`<状态目录>/omlx-base`，拿不到是 `base_unavailable`）。
     fn launch_recipe(&self, state_dir: &Path) -> Result<Arc<dyn EngineRecipe>, PrepareFailure>;
@@ -164,6 +171,14 @@ impl EngineBackend for OmlxBackend {
         Arc::new(self.recipe())
     }
 
+    fn discovery_recipe(&self, state_dir: &Path) -> Arc<dyn EngineRecipe> {
+        Arc::new(
+            self.recipe().with_signature_cache_dir(
+                state_dir.join(idoris_upstream::engine::SIGNATURE_CACHE_DIR),
+            ),
+        )
+    }
+
     fn launch_recipe(&self, state_dir: &Path) -> Result<Arc<dyn EngineRecipe>, PrepareFailure> {
         // iDoris 自己的 base：oMLX 会把命令行参数落盘到 base，所以不能让它去用用户的 `~/.omlx`。建不出来、核对不过
         // 就不拉起（规范 §2.7.6 的 `base_unavailable`），不回退到用户的目录。
@@ -256,6 +271,27 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn discovery_remembers_signature_checks_under_the_state_dir_and_probing_does_not() {
+        let state = Path::new("/tmp/idoris state");
+        let backend = OmlxBackend::from_env();
+        assert_eq!(
+            backend
+                .discovery_recipe(state)
+                .discovery_plan()
+                .signature_cache_dir,
+            Some(state.join("engines-codesign"))
+        );
+        assert_eq!(
+            backend.probe_recipe().discovery_plan().signature_cache_dir,
+            None
+        );
+        assert!(matches!(
+            backend.discovery_recipe(state).discovery_plan().codesign,
+            CodesignPolicy::Verify(_)
+        ));
+    }
 
     /// 一次真实构造的拉起（不执行任何东西）：oMLX 的配方、一个带空格的状态目录（`Application Support`）、一把私有 key。
     fn launch(budget: Option<u64>, state_dir: &Path, models_dir: &Path) -> (EngineLaunch, String) {

@@ -133,6 +133,7 @@ function adminV0UpstreamCorpus(): Array<[Name, unknown]> {
     { ...managedUpstream, engine_kind: "unknown" },
     { ...without(managedUpstream, "pid"), state: "stopped", owned: false, restart_required: true },
     { ...without(managedUpstream, "pid"), state: "absent", reason: "engine_not_found", owned: false, restart_required: true },
+    { ...without(managedUpstream, "pid"), state: "absent", reason: "engine_verify_timeout", owned: false, restart_required: true },
     { ...managedUpstream, state: "stopping" },
     { ...managedUpstream, state: "Ready" },
     { ...managedUpstream, reason: "nope" },
@@ -318,7 +319,9 @@ const adminUpstreamCases: Array<[string, unknown, boolean]> = [
   ["a failed managed engine with a reason and its failure facts", { ...without(managedUpstream, "pid"), state: "failed", reason: "crash_loop", owned: false, restart_required: true, failure_count: 6, last_failure_at_ms: 1763625330123 }, true],
   ["restart_required is mandatory", without(managedUpstream, "restart_required"), false],
   ["a state outside the frozen seven", { ...managedUpstream, state: "stopping" }, false],
-  ["a reason outside the frozen ten", { ...managedUpstream, reason: "disk_full" }, false],
+  // wire 1.5.0: an executable whose signature check timed out (no verdict yet), re-checked in the background.
+  ["an absent engine whose signature check timed out (wire 1.5.0)", { ...without(managedUpstream, "pid"), state: "absent", reason: "engine_verify_timeout", owned: false, restart_required: true }, true],
+  ["a reason outside the eleven", { ...managedUpstream, reason: "disk_full" }, false],
   ["no secret-bearing field is allowed: api_key", { ...managedUpstream, api_key: "k" }, false],
   ["no secret-bearing field is allowed: token", { ...managedUpstream, token: "t" }, false],
   ["no secret-bearing field is allowed: instance_nonce", { ...managedUpstream, instance_nonce: "n" }, false],

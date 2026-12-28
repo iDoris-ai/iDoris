@@ -12,9 +12,10 @@
 //! - 所有托管引擎都落定：放行。有没就绪的（终局的失败）就是**降级放行**（[`GateOutcome::degraded`]）：完整的 Router 照常服务别的卡，
 //!   路由到没就绪的托管卡的请求直接 503 并带上原因，`/health.phase` 是 `degraded`。
 //! - 到了 [`EngineManager::gate_deadline`]（管理器启动之后一个启动超时，oMLX 缺省 90 秒）还有引擎没落定：**到点就算它落定**——
-//!   [`EngineManager::give_up_unsettled`] 放弃它（停掉半拉起的引擎，`failed` + `startup_timeout`，不再重试），然后降级放行。
+//!   [`EngineManager::give_up_unsettled`] 放弃它的本轮启动（停掉半拉起的引擎，`failed` + `startup_timeout`），然后降级放行。
 //!   不等熔断：熔断最坏要把「每次都等满启动超时」的失败攒够 6 次，要等近 10 分钟，这段时间里别的卡都在 503。
-//! - 降级放行之后，只有 `absent` 的托管引擎会定时重查。引擎恢复后补建 Supervisor，采样成功才发布就绪。
+//! - 降级放行之后，`absent` 的与被放弃（`failed` + `startup_timeout`）的托管引擎会每 60 秒定时重查，重查期间状态不抖动、
+//!   不计入熔断。引擎恢复后补建 Supervisor，采样成功才发布就绪。
 //!
 //! 完整的 Router 怎么建由调用方给（[`Finalize`]，它会拿到 [`GateOutcome`]）：这里只管「什么时候建、建好之后怎么放上去」，
 //! 所以进程内测试用不着起整个服务。
