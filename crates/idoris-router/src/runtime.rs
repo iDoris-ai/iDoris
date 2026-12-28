@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use idoris_backend::{
@@ -22,9 +22,30 @@ use crate::dispatch::BoundSupervisor;
 /// request confirms the breach (`X-iDoris-Headroom-Breach: confirmed`).
 const HEADROOM_BYTES: u64 = idoris_recommender::chat_recommendation::HEADROOM_BYTES;
 
+/// Shared across the router, admin and manager clones. Only the engine actor
+/// may start this Supervisor, after it has verified the recovered endpoint.
+#[derive(Debug)]
+struct DeferredSupervisor {
+    card: ComponentCard,
+    params: AdapterParams,
+    config: SupervisorConfig,
+    remote_kill_switch: bool,
+    bound: OnceLock<BoundSupervisor>,
+}
+
+fn supervisor_config(allocated_budget_bytes: Option<u64>) -> SupervisorConfig {
+    SupervisorConfig {
+        budget_gb: allocated_budget_bytes
+            .map(|bytes| bytes as f64 / 1_000_000_000.0)
+            .unwrap_or_else(|| SupervisorConfig::default().budget_gb),
+        ..SupervisorConfig::default()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeRegistry {
     supervisors: BTreeMap<String, BoundSupervisor>,
+    deferred: BTreeMap<String, Arc<DeferredSupervisor>>,
     startup_capacity: Option<Arc<GlobalCapacityLedger>>,
     #[cfg(test)]
     ready_snapshot_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -88,12 +109,7 @@ impl RuntimeRegistry {
     where
         F: Fn(&ComponentCard) -> Result<std::sync::Arc<dyn RuntimeAdapter>, BackendError>,
     {
-        let config = SupervisorConfig {
-            budget_gb: allocated_budget_bytes
-                .map(|bytes| bytes as f64 / 1_000_000_000.0)
-                .unwrap_or_else(|| SupervisorConfig::default().budget_gb),
-            ..SupervisorConfig::default()
-        };
+        let config = supervisor_config(allocated_budget_bytes);
         let budget_gb = config.budget_gb;
         let startup_capacity = Arc::new(match allocated_budget_bytes {
             Some(bytes) => GlobalCapacityLedger::new_bytes_with_headroom(bytes, HEADROOM_BYTES),
@@ -102,6 +118,7 @@ impl RuntimeRegistry {
         });
         let mut registry = Self {
             supervisors: BTreeMap::new(),
+            deferred: BTreeMap::new(),
             startup_capacity: Some(startup_capacity.clone()),
             #[cfg(test)]
             ready_snapshot_calls: Arc::default(),
@@ -188,18 +205,54 @@ impl RuntimeRegistry {
         remote_kill_switch: bool,
         params: &AdapterParams,
     ) -> Result<Self, String> {
-        let cards: Vec<ComponentCard> = cards
+        let (active, deferred): (Vec<_>, Vec<_>) = cards
             .iter()
-            .filter(|card| !degraded(&card.provider.id))
             .cloned()
-            .collect();
-        Self::spawn_with_local_factory(
-            &cards,
+            .partition(|card| !degraded(&card.provider.id));
+        let mut registry = Self::spawn_with_local_factory(
+            &active,
             local,
             allocated_budget_bytes,
             remote_kill_switch,
             |card| create_adapter_with(card, params),
+        )?;
+        for card in deferred {
+            if uses_supervisor(&card)? {
+                registry.deferred.insert(
+                    card.provider.id.clone(),
+                    Arc::new(DeferredSupervisor {
+                        card,
+                        params: *params,
+                        config: supervisor_config(allocated_budget_bytes),
+                        remote_kill_switch,
+                        bound: OnceLock::new(),
+                    }),
+                );
+            }
+        }
+        Ok(registry)
+    }
+
+    /// The gate skipped this card. Reuse the original budget and shared ledger,
+    /// and wait for the normal startup sample before advertising readiness.
+    pub(crate) async fn start_deferred(&self, id: &str) -> Result<(), BackendError> {
+        let Some(slot) = self.deferred.get(id) else {
+            return Ok(());
+        };
+        let handle = spawn_runtime_with_factory(
+            &slot.card,
+            &|card| create_adapter_with(card, &slot.params),
+            self.startup_capacity.as_ref(),
+            slot.config.clone(),
+            slot.remote_kill_switch,
         )
+        .map_err(BackendError::internal)?
+        .ok_or_else(|| BackendError::internal("missing deferred Supervisor"))?;
+        let bound = BoundSupervisor::new(&slot.card, handle);
+        slot.bound
+            .set(bound.clone())
+            .map_err(|_| BackendError::internal("duplicate deferred Supervisor"))?;
+        bound.status().await.map(|_| ())
     }
 
     /// Resolve the adapters' environment parameters for the **original** card set, before anything starts (interface
@@ -333,14 +386,24 @@ impl RuntimeRegistry {
     }
 
     pub fn get(&self, provider_id: &str) -> Option<&BoundSupervisor> {
-        self.supervisors.get(provider_id)
+        self.supervisors
+            .get(provider_id)
+            .or_else(|| self.deferred.get(provider_id)?.bound.get())
+    }
+
+    fn active(&self) -> impl Iterator<Item = (&String, &BoundSupervisor)> {
+        self.supervisors.iter().chain(
+            self.deferred
+                .iter()
+                .filter_map(|(id, slot)| Some((id, slot.bound.get()?))),
+        )
     }
 
     pub(crate) async fn status_observations(
         &self,
     ) -> Vec<(String, Result<BackendStatus, BackendError>)> {
         let mut observations = Vec::with_capacity(self.supervisors.len());
-        for (provider_id, supervisor) in &self.supervisors {
+        for (provider_id, supervisor) in self.active() {
             observations.push((provider_id.clone(), supervisor.status().await));
         }
         observations
@@ -353,17 +416,18 @@ impl RuntimeRegistry {
                 .into_iter()
                 .map(|bound| (bound.provider_id().to_string(), bound))
                 .collect(),
+            deferred: BTreeMap::new(),
             startup_capacity: None,
             ready_snapshot_calls: Arc::default(),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.supervisors.len()
+        self.active().count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.supervisors.is_empty()
+        self.active().next().is_none()
     }
 
     /// Wait for every lifecycle runtime's startup reconciliation, then return
@@ -375,7 +439,7 @@ impl RuntimeRegistry {
         let Some(ledger) = &self.startup_capacity else {
             return Ok(None);
         };
-        for supervisor in self.supervisors.values() {
+        for (_, supervisor) in self.active() {
             supervisor.status().await?;
         }
         ledger.snapshot().map(Some)
@@ -383,7 +447,7 @@ impl RuntimeRegistry {
 
     pub async fn queue_depth(&self) -> u64 {
         let mut depth = 0_u64;
-        for (provider_id, supervisor) in &self.supervisors {
+        for (provider_id, supervisor) in self.active() {
             depth = add_status_depth(depth, provider_id, supervisor.status().await);
         }
         depth
@@ -397,7 +461,7 @@ impl RuntimeRegistry {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut ready = BTreeSet::new();
         for (provider_id, model_id) in targets {
-            if let Some(supervisor) = self.supervisors.get(&provider_id)
+            if let Some(supervisor) = self.get(&provider_id)
                 && ready_for_affinity(supervisor.is_ready(&model_id).await)
             {
                 ready.insert(provider_id);
@@ -440,6 +504,7 @@ impl From<BoundSupervisor> for RuntimeRegistry {
         supervisors.insert(bound.provider_id().to_string(), bound);
         Self {
             supervisors,
+            deferred: BTreeMap::new(),
             startup_capacity: None,
             #[cfg(test)]
             ready_snapshot_calls: Arc::default(),
@@ -1023,6 +1088,7 @@ mod tests {
                 ("a".into(), mock_bound(&a)),
                 ("b".into(), mock_bound(&b)),
             ]),
+            deferred: BTreeMap::new(),
             startup_capacity: None,
             ready_snapshot_calls: Arc::default(),
         };

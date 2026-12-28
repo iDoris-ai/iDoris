@@ -179,7 +179,9 @@ enum Count {
 /// 空闲时在等什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Idle {
-    /// 终态（`absent`、配置性的 `failed`、`unavailable`、被放弃）：只等命令。
+    /// 找不到合格的可执行文件：落定后低频重试，不计入熔断。
+    Absent,
+    /// 终态（配置性的 `failed`、`unavailable`、被放弃）：只等命令。
     Terminal,
     /// 熔断（`failed` + `crash_loop`）：每隔半开间隔重试一次，也等命令；门控降级放行之后不再重试（冻结）。
     CrashLoop,
@@ -199,6 +201,8 @@ enum Step {
 enum Attempt {
     /// 引擎就绪（`Actor::engine` 或 `Actor::external` 已设）。
     Ready,
+    /// 可执行文件缺失或校验失败。
+    Absent,
     /// 终态：不会自己好，等 `start`（门控降级放行时没就绪的实例冻结，连 `start` 也不接受，见 `Actor::frozen`）。
     Terminal {
         state: UpstreamState,
@@ -485,7 +489,7 @@ impl Actor {
         self.emit(state, reason, false, Count::Skip);
     }
 
-    /// 发布一个终局的状态：这个实例不会自己再往就绪走了，门控把它算作「落定」。
+    /// 发布门控算作「落定」的状态。
     fn publish_terminal(&mut self, state: UpstreamState, reason: Option<UpstreamReason>) {
         self.emit(state, reason, true, Count::Edge);
     }
@@ -662,8 +666,7 @@ impl Actor {
             Command::GiveUp if self.state == UpstreamState::Ready || self.terminal => {
                 Some(Ok(self.view()))
             }
-            // 降级放行之后，这个上游不再启动：放行时它没就绪，完整的 Router 里根本没有它的 Supervisor（要重启 iDoris）。放行时
-            // 就绪的上游不冻结：它们的 Supervisor 在引擎换代之后复位（[`Self::sync_supervisor`]）。
+            // 降级放行时冻结手动启动，缺失的引擎自动恢复后才解除。
             Command::Start | Command::Restart if self.frozen() => {
                 Some(Err(CommandError::RestartRequired))
             }
@@ -1294,10 +1297,10 @@ impl Actor {
 
     async fn attempt_cycle(&mut self) -> Step {
         // 操作员的 `restart` 从受理到就绪一直是 `restarting`（Agent24 对它有界等待），不记失败；别的（冷启动、`start`、半开重试）
-        // 是 `starting`。
+        // 是 `starting`。后台重查沿用 absent 与原因，避免每轮切换状态、刷日志。
         if self.op == Some(Op::Restart) {
             self.publish_uncounted(UpstreamState::Restarting, None);
-        } else {
+        } else if self.state != UpstreamState::Absent {
             self.publish(UpstreamState::Starting, None);
         }
         let outcome = self.attempt().await;
@@ -1335,6 +1338,12 @@ impl Actor {
                         Step::Idle(Idle::Terminal)
                     }
                 }
+            }
+            Attempt::Absent => {
+                self.redecide_since = None;
+                self.finish_op();
+                self.publish_terminal(UpstreamState::Absent, Some(UpstreamReason::EngineNotFound));
+                Step::Idle(Idle::Absent)
             }
             Attempt::Terminal { state, reason } => {
                 self.redecide_since = None;
@@ -1446,7 +1455,7 @@ impl Actor {
 
     async fn idle(&mut self, idle: Idle) -> Step {
         let delay = match idle {
-            Idle::CrashLoop => self.timings().half_open_interval,
+            Idle::Absent | Idle::CrashLoop => self.timings().half_open_interval,
             // 没有计时器：只等命令。给一个足够长的上限，`wait` 返回「没被打断」时重新等。
             Idle::Terminal | Idle::Stopped => Duration::from_secs(24 * 3600),
         };
@@ -1454,8 +1463,15 @@ impl Actor {
             return Step::Idle(idle);
         }
         match idle {
-            // 门控已经在这个实例没就绪的时候降级放行了：不再半开重试（重试好了也读不到：Supervisor 的快照是放行时
-            // 创建的，要重启 iDoris）。
+            // 等完整的 Router 挂上共享的 Supervisor 表，避免补建与门控放行交错。
+            Idle::Absent
+                if self.shared.expects_runtimes.load(Ordering::SeqCst)
+                    && self.shared.runtimes.get().is_none() =>
+            {
+                Step::Idle(idle)
+            }
+            Idle::Absent => Step::Attempt,
+            // 其他降级放行的实例保持冻结。
             Idle::CrashLoop if self.frozen() => Step::Idle(idle),
             // 半开：试一次。
             Idle::CrashLoop => Step::Attempt,
@@ -1669,27 +1685,28 @@ impl Actor {
             .executables
             .get(self.plan.backend.kind().as_str())
             .cloned();
-        let found = match probe_recipe.discover(explicit.as_deref()).await {
+        let Some(result) = self
+            .unless_shutdown(probe_recipe.discover(explicit.as_deref()))
+            .await
+        else {
+            return Attempt::Interrupted;
+        };
+        let found = match result {
             Ok(found) => found,
-            Err(DiscoveryError::NotFound) => {
-                return Attempt::Terminal {
-                    state: UpstreamState::Absent,
-                    reason: Some(UpstreamReason::EngineNotFound),
-                };
-            }
-            Err(DiscoveryError::Rejected(rejections)) => {
-                let detail: Vec<String> = rejections
-                    .iter()
-                    .map(|r| format!("{}：{}", r.path.display(), r.reason.code()))
-                    .collect();
-                self.log(&format!(
-                    "找到的可执行文件没有通过校验（{}）",
-                    detail.join("；")
-                ));
-                return Attempt::Terminal {
-                    state: UpstreamState::Absent,
-                    reason: Some(UpstreamReason::EngineNotFound),
-                };
+            Err(error) => {
+                if self.state != UpstreamState::Absent
+                    && let DiscoveryError::Rejected(rejections) = error
+                {
+                    let detail: Vec<String> = rejections
+                        .iter()
+                        .map(|r| format!("{}：{}", r.path.display(), r.reason.code()))
+                        .collect();
+                    self.log(&format!(
+                        "找到的可执行文件没有通过校验（{}）",
+                        detail.join("；")
+                    ));
+                }
+                return Attempt::Absent;
             }
         };
 
@@ -2194,6 +2211,19 @@ impl Actor {
     async fn sync_supervisor(&mut self) -> Synced {
         let identity = self.current_identity();
         let Some(bound) = self.supervisor() else {
+            // 降级放行时没有采样这个端点。确认引擎之后才补建，并等它的首次采样完成。
+            if self.frozen()
+                && let Some(runtimes) = self.shared.runtimes.get()
+            {
+                match self
+                    .unless_shutdown(runtimes.start_deferred(&self.plan.id))
+                    .await
+                {
+                    None => return Synced::Shutdown,
+                    Some(Err(error)) => return self.sync_failed(error).await,
+                    Some(Ok(())) => {}
+                }
+            }
             self.identity = identity;
             return Synced::Done;
         };
@@ -2215,22 +2245,24 @@ impl Actor {
                 self.identity = None;
                 Synced::Shutdown
             }
-            Err(error) => {
-                // 引擎不能放行：账本的状态不明（粘滞着采样的错误，或者根本没动），也没有人确认它对得上这个进程。停掉引擎；
-                // 下一个就绪的引擎一定要再复位。
-                self.log(&format!(
-                    "引擎换代之后复位 Supervisor 失败（{}）",
-                    error.reason_code()
-                ));
-                self.identity = None;
-                if let Some(owned) = self.engine.take() {
-                    self.stop_engine(owned).await;
-                }
-                // 接管的外部引擎：这个实例不再监督它，已验证的登记不能留着（Codex 终审 H2）。
-                self.revoke_external_authorization();
-                classify_reset_failure(&error)
-            }
+            Err(error) => self.sync_failed(error).await,
         }
+    }
+
+    async fn sync_failed(&mut self, error: BackendError) -> Synced {
+        // 引擎不能放行：账本的状态不明（粘滞着采样的错误，或者根本没动），也没有人确认它对得上这个进程。停掉引擎；
+        // 下一个就绪的引擎一定要再复位。
+        self.log(&format!(
+            "引擎换代之后复位 Supervisor 失败（{}）",
+            error.reason_code()
+        ));
+        self.identity = None;
+        if let Some(owned) = self.engine.take() {
+            self.stop_engine(owned).await;
+        }
+        // 接管的外部引擎：这个实例不再监督它，已验证的登记不能留着（Codex 终审 H2）。
+        self.revoke_external_authorization();
+        classify_reset_failure(&error)
     }
 
     /// 复位之后开门（新进程的账本已经对上了）。Supervisor 没了（actor 退出、中毒）是终局。

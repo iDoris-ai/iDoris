@@ -5,7 +5,7 @@
 //! 在创建时对引擎采样一次，所以只能在引擎落定之后创建，否则会把启动错误粘滞住）并替换上去。`phase` 只在替换完成之后才可能是
 //! `ready`。
 //!
-//! **落定**（[`EngineManager::wait_all_settled`]）是 `ready`，或不会自己好的终局：配置性失败、`engine_not_found`、需要 key、
+//! **落定**（[`EngineManager::wait_all_settled`]）是 `ready`，或本轮启动已结束：配置性失败、`engine_not_found`、需要 key、
 //! 熔断……（`starting`、`restarting` 不算，它们还在往前走）。**门控不能被一个起不来的托管引擎无限期拖住**——那样同一个进程里
 //! 健康的 resident 卡、自定义上游也跟着 503（接口规范 §2.7.6：`engine_not_found` 时 iDoris 本身继续服务）。所以：
 //!
@@ -14,8 +14,7 @@
 //! - 到了 [`EngineManager::gate_deadline`]（管理器启动之后一个启动超时，oMLX 缺省 90 秒）还有引擎没落定：**到点就算它落定**——
 //!   [`EngineManager::give_up_unsettled`] 放弃它（停掉半拉起的引擎，`failed` + `startup_timeout`，不再重试），然后降级放行。
 //!   不等熔断：熔断最坏要把「每次都等满启动超时」的失败攒够 6 次，要等近 10 分钟，这段时间里别的卡都在 503。
-//! - 降级放行之后，没就绪的托管引擎**冻结**：不再半开重试，不再接受 `start`，要重启 iDoris（它们的 Supervisor 在放行时创建，
-//!   看到的是一个失败的引擎，之后即使引擎好了也读不到：运行期引擎换代是 v0.6.1 / S10 的事）。
+//! - 降级放行之后，只有 `absent` 的托管引擎会定时重查。引擎恢复后补建 Supervisor，采样成功才发布就绪。
 //!
 //! 完整的 Router 怎么建由调用方给（[`Finalize`]，它会拿到 [`GateOutcome`]）：这里只管「什么时候建、建好之后怎么放上去」，
 //! 所以进程内测试用不着起整个服务。
@@ -62,6 +61,7 @@ pub fn spawn(
     finalize: Finalize,
     cancel: CancellationToken,
 ) -> GateTask {
+    manager.expect_runtimes();
     let (failure, failed) = oneshot::channel();
     let handle = tokio::spawn(async move {
         // 创建完整服务体时 panic（一个 bug）：守卫把它当成启动失败报出去，否则数据面会一直 503 而没人知道为什么。
