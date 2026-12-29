@@ -361,13 +361,13 @@ fn log_line(line: &str) {
 }
 
 fn role_persist_failed(message: String) -> Response {
+    // 原始错误可能带本机路径：只写日志，不回给客户端。
+    log_line(&format!("角色绑定写回组件卡失败，绑定保持原值：{message}"));
     error_envelope_with_reason(
         StatusCode::INTERNAL_SERVER_ERROR,
         "role_persist_failed",
         "role_persist_failed",
-        format!(
-            "the component card could not be written ({message}); the role binding is unchanged"
-        ),
+        "the component card could not be written; the role binding is unchanged".to_string(),
     )
 }
 
