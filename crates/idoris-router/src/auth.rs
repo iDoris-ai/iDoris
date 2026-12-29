@@ -11,8 +11,11 @@ use axum::http::{HeaderMap, header::AUTHORIZATION};
 use idoris_contracts::common::{FallbackPolicy, PrivacyClass};
 use idoris_policy::ROLES;
 use idoris_tenancy::virtual_key::VirtualKeySecret;
-use idoris_tenancy::virtual_key::store::{AuthenticatedVirtualKey, VirtualKeyStore};
+use idoris_tenancy::virtual_key::store::{
+    AuthenticatedVirtualKey, VirtualKeyScope, VirtualKeyStore,
+};
 
+use crate::admin::SharedAdminToken;
 use crate::profile::ParsedProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,10 +116,17 @@ pub trait CredentialGate: Send + Sync {
     fn check(&self, key_id: &str, now_ms: i64) -> Result<(), VirtualKeyAuthError>;
 }
 
+/// `key_id` recorded for a request authenticated with the in-memory launch secret (D1 resident form). Not a
+/// virtual key in the store; the budget ledger just records this name.
+pub const LAUNCH_SECRET_KEY_ID: &str = "launch_secret";
+
 #[derive(Clone)]
 pub struct VirtualKeyAuthenticator {
     store: Arc<Mutex<VirtualKeyStore>>,
     gate: Option<Arc<dyn CredentialGate>>,
+    /// D1 resident form only: the launch secret read from stdin (memory only, never stored). A bearer equal to it
+    /// (constant-time) is accepted with full data-plane authority; every virtual key in the store keeps working.
+    launch_secret: Option<SharedAdminToken>,
     #[cfg(test)]
     before_store_lock: Option<Arc<tokio::sync::Notify>>,
 }
@@ -126,6 +136,7 @@ impl VirtualKeyAuthenticator {
         Self {
             store,
             gate: None,
+            launch_secret: None,
             #[cfg(test)]
             before_store_lock: None,
         }
@@ -135,6 +146,13 @@ impl VirtualKeyAuthenticator {
     /// byte-for-byte the pre-S2 behaviour.
     pub fn with_gate(mut self, gate: Arc<dyn CredentialGate>) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    /// Also accept the in-memory launch secret (D1 resident form). The same slot backs Admin authentication, so the
+    /// data plane and `/admin/*` accept exactly the same secret.
+    pub fn with_launch_secret(mut self, secret: SharedAdminToken) -> Self {
+        self.launch_secret = Some(secret);
         self
     }
 
@@ -159,6 +177,11 @@ impl VirtualKeyAuthenticator {
         headers: &HeaderMap,
         holder: H,
     ) -> Result<AuthenticatedVirtualKey, VirtualKeyAuthError> {
+        if let Some(launch_secret) = &self.launch_secret
+            && bearer_token(headers).is_ok_and(|token| launch_secret.matches(token))
+        {
+            return Ok(launch_secret_identity());
+        }
         let secret = bearer_secret(headers)?;
         let store = self.store.clone();
         let gate = self.gate.clone();
@@ -244,7 +267,29 @@ fn server_now_ms() -> Result<i64, VirtualKeyAuthError> {
         .map_err(|_| VirtualKeyAuthError::Unavailable)
 }
 
+/// The identity of a request that presented the launch secret: every role, every privacy class, no tenant
+/// ceiling, no expiry (the secret itself is replaced on every start).
+fn launch_secret_identity() -> AuthenticatedVirtualKey {
+    AuthenticatedVirtualKey {
+        key_id: LAUNCH_SECRET_KEY_ID.to_string(),
+        scope: VirtualKeyScope {
+            owner: LAUNCH_SECRET_KEY_ID.to_string(),
+            tenant_id: None,
+            allowed_privacy: vec![PrivacyClass::LocalOnly, PrivacyClass::Any],
+            allowed_roles: ROLES.iter().map(|role| role.as_str().to_string()).collect(),
+            budget_ref: None,
+            expires_at_ms: None,
+            admin_scopes: Vec::new(),
+        },
+    }
+}
+
 pub(crate) fn bearer_secret(headers: &HeaderMap) -> Result<VirtualKeySecret, VirtualKeyAuthError> {
+    VirtualKeySecret::parse(bearer_token(headers)?).map_err(|_| VirtualKeyAuthError::Unauthorized)
+}
+
+/// The raw token of exactly one `Authorization: Bearer <token>` header (scheme case-insensitive).
+fn bearer_token(headers: &HeaderMap) -> Result<&str, VirtualKeyAuthError> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let first = values.next().ok_or(VirtualKeyAuthError::Unauthorized)?;
     if values.next().is_some() {
@@ -259,7 +304,7 @@ pub(crate) fn bearer_secret(headers: &HeaderMap) -> Result<VirtualKeySecret, Vir
     if parts.next().is_some() || !scheme.eq_ignore_ascii_case("bearer") {
         return Err(VirtualKeyAuthError::Unauthorized);
     }
-    VirtualKeySecret::parse(token).map_err(|_| VirtualKeyAuthError::Unauthorized)
+    Ok(token)
 }
 
 #[cfg(test)]
@@ -358,6 +403,50 @@ mod tests {
             .unwrap_err(),
             VirtualKeyAuthError::Unauthorized
         );
+    }
+
+    /// D1：装了启动密钥之后，它与库里的 virtual key 都能通过；错的、缺的、格式不对的仍是 401。没装时启动密钥形状的 bearer 不被接受。
+    #[tokio::test]
+    async fn launch_secret_and_stored_virtual_keys_are_both_accepted() {
+        let key = MintedVirtualKey::mint();
+        let secret = "ab".repeat(32);
+        let slot = crate::admin::SharedAdminToken::new(
+            crate::admin::AdminSessionToken::from_launcher_secret(secret.as_bytes()).unwrap(),
+        );
+        let plain = authenticator(&key, None);
+        assert_eq!(
+            plain
+                .authenticate(&bearer(&format!("Bearer {secret}")))
+                .await
+                .unwrap_err(),
+            VirtualKeyAuthError::Unauthorized
+        );
+        let auth = plain.with_launch_secret(slot);
+        let identity = auth
+            .authenticate(&bearer(&format!("bearer {secret}")))
+            .await
+            .unwrap();
+        assert_eq!(identity.key_id, LAUNCH_SECRET_KEY_ID);
+        assert_eq!(identity.scope.tenant_id, None);
+        assert!(identity.scope.allowed_privacy.contains(&PrivacyClass::Any));
+        assert_eq!(identity.scope.allowed_roles.len(), ROLES.len());
+        let stored = auth
+            .authenticate(&bearer(&format!("Bearer {}", key.secret.expose_secret())))
+            .await
+            .unwrap();
+        assert_eq!(stored.key_id, key.key_id);
+        for headers in [
+            HeaderMap::new(),
+            bearer(&format!("Bearer {}", "cd".repeat(32))),
+            bearer(&format!("Bearer {}", &secret[..63])),
+            bearer(&format!("Bearer {secret} extra")),
+            bearer(&format!("Basic {secret}")),
+        ] {
+            assert_eq!(
+                auth.authenticate(&headers).await.unwrap_err(),
+                VirtualKeyAuthError::Unauthorized
+            );
+        }
     }
 
     /// 计数「被丢弃了几次」的守卫（代替云入口的认证并发名额）。

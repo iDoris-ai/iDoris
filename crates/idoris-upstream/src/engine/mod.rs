@@ -107,7 +107,7 @@ pub use record::{
     MAX_COMMAND_BYTES, MAX_RECORD_BYTES, OwnershipRecord, OwnershipStore, RECORD_SCHEMA,
     RecordError, recorded_ports,
 };
-pub use state::{STATE_DIR_ENV, default_state_dir, state_dir_from};
+pub use state::{STATE_DIR_ENV, default_state_dir, set_process_state_dir, state_dir_from};
 pub use version::{VersionError, parse_version, run_version_command};
 
 /// 通用层单元测试用的假配方（与任何真实引擎无关）。

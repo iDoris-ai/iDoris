@@ -69,6 +69,8 @@ pub mod auth;
 /// Injectable `/capabilities` provider boundary (B1 task32). Live capacity
 /// aggregation is wired by task33.
 pub mod capabilities;
+/// 常驻服务（D1）启动时自算的内存预算（设计文档 d1-resident-service.md「内存预算」）。
+pub mod host_budget;
 pub mod host_facts;
 /// Offline, local-only virtual-key issuance. Plaintext is returned once to
 /// the caller and is never persisted.
@@ -87,6 +89,7 @@ pub mod discovery;
 pub mod engine_kind;
 pub mod instance_nonce;
 pub mod launcher_frame;
+pub mod legacy_import;
 /// IDORIS-CORE S5（接口规范 §2.7.6、§2.7.7）：引擎管理器（状态机、退避、熔断、探测、所有权与孤儿接管、私有 key、
 /// 围栏）与启动门控。和发现文件（`discovery`）一样只支持 unix。
 pub mod lifecycle;

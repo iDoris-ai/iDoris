@@ -59,6 +59,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 # direct `idoris-router` edge onto an already-vendored crate.
 indexmap = "2"
 ring = "0.17"
+# D1 旧状态导入：只读打开源库，再用 VACUUM INTO 把 WAL 收进新文件。
+rusqlite = { workspace = true }
 subtle = { workspace = true }
 # IDORIS-CORE S5：`swap`（可原子替换的服务体）要在运行期调用 axum `Router` 的 `Service::call`，引擎管理器的
 # `EngineBackend` 是 `async_trait`。两个都是 workspace 里早已有的 crate（以前只在 dev-dependencies），没有新增 crate，Cargo.lock 不变。
