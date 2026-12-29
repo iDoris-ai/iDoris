@@ -37,6 +37,13 @@ pub fn resolve_env(name: &str, default_relative: &str) -> Result<PathBuf, String
     resolve_path(None, default_relative, &executable)
 }
 
+/// 只取可执行文件旁的随包路径，不看任何环境变量（D1 常驻服务形式的 catalog、routing-policy）。
+pub fn bundled_path(default_relative: &str) -> Result<PathBuf, String> {
+    let executable =
+        std::env::current_exe().map_err(|err| format!("无法定位当前可执行文件：{err}"))?;
+    resolve_path(None, default_relative, &executable)
+}
+
 /// `trim` 只用来判断是不是整个都是空白；非空的值原样做成路径（首尾的空白是路径的一部分，#L1）。
 fn non_blank_path(value: String) -> Option<PathBuf> {
     (!value.trim().is_empty()).then(|| PathBuf::from(value))

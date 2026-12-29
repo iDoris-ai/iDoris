@@ -185,6 +185,24 @@ impl RuntimeRegistry {
         )
     }
 
+    /// [`Self::spawn_with_local_configs_budget_and_kill_switch`] with already-resolved adapter parameters: reads nothing
+    /// from the environment (D1 resident form, which reads no `IDORIS_*`).
+    pub fn spawn_with_adapter_params(
+        cards: &[ComponentCard],
+        local: &BTreeMap<String, LocalHttpRuntimeConfig>,
+        allocated_budget_bytes: Option<u64>,
+        remote_kill_switch: bool,
+        params: &AdapterParams,
+    ) -> Result<Self, String> {
+        Self::spawn_with_local_factory(
+            cards,
+            local,
+            allocated_budget_bytes,
+            remote_kill_switch,
+            |card| create_adapter_with(card, params),
+        )
+    }
+
     /// Build the Supervisor table when the start-up gate opens (interface spec §2.7.6, erratum 12 (3)).
     ///
     /// Managed cards the gate gave up on (`degraded`: no Supervisor is created for an engine that did not come up)
@@ -279,6 +297,24 @@ impl RuntimeRegistry {
         cards: &[ComponentCard],
         local: &BTreeMap<String, LocalHttpRuntimeConfig>,
     ) -> Result<AdapterParams, String> {
+        Self::resolve_adapter_params_with(cards, local, AdapterParams::from_env)
+    }
+
+    /// [`Self::resolve_adapter_params`] with the parameters given instead of read from the environment (D1 resident
+    /// form: always [`AdapterParams::default`]); the same dry run of every Supervisor card.
+    pub fn validate_adapter_params(
+        cards: &[ComponentCard],
+        local: &BTreeMap<String, LocalHttpRuntimeConfig>,
+        params: AdapterParams,
+    ) -> Result<AdapterParams, String> {
+        Self::resolve_adapter_params_with(cards, local, move || Ok(params))
+    }
+
+    fn resolve_adapter_params_with(
+        cards: &[ComponentCard],
+        local: &BTreeMap<String, LocalHttpRuntimeConfig>,
+        resolve: impl FnOnce() -> Result<AdapterParams, BackendError>,
+    ) -> Result<AdapterParams, String> {
         let mut supervised = Vec::new();
         for card in cards {
             if uses_supervisor(card)? {
@@ -289,8 +325,9 @@ impl RuntimeRegistry {
             .iter()
             .find(|card| !local.contains_key(&card.provider.id))
         {
-            Some(card) => AdapterParams::from_env()
-                .map_err(|error| format!("provider {}: {error}", card.provider.id))?,
+            Some(card) => {
+                resolve().map_err(|error| format!("provider {}: {error}", card.provider.id))?
+            }
             None => AdapterParams::default(),
         };
         for card in supervised {

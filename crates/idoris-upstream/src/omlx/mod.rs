@@ -988,18 +988,13 @@ impl RuntimeAdapter for OmlxAdapter {
         if let Some(path) = &self.load_fence_path {
             return Ok(path.clone());
         }
-        let root = std::env::var_os("IDORIS_STATE_DIR")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| std::path::PathBuf::from(home).join(".local/state/idoris"))
-            })
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| {
-                BackendError::internal(
-                    "a persistent absolute IDORIS_STATE_DIR or HOME is required for the load fence",
-                )
-            })?;
+        // 与引擎管理器同一条规则、同一个根（`engine::default_state_dir`：常驻服务形式定下的 `<data_dir>/state`，
+        // 否则 `IDORIS_STATE_DIR`，缺省 `$HOME/.local/state/idoris`）。
+        let root = crate::engine::default_state_dir().ok_or_else(|| {
+            BackendError::internal(
+                "a persistent absolute IDORIS_STATE_DIR or HOME is required for the load fence",
+            )
+        })?;
         load_fence_path_in(&root, &self.base_url)
     }
 

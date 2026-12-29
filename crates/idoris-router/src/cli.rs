@@ -5,6 +5,9 @@ use std::ffi::OsString;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Serve(ServeOptions),
+    /// `idoris serve --port <n> --data-dir <绝对路径> --launch-secret-stdin`（D1：Agent24 通用常驻服务）。
+    /// 不读任何 `IDORIS_*`；配置全部由这三个参数和可执行文件旁的 `config/` 决定。
+    ServeResident(ResidentOptions),
     Admin(AdminCommand),
     Key(KeyCommand),
     SetupOmlx(SetupOptions),
@@ -292,6 +295,43 @@ pub struct ServeOptions {
     pub launcher_stdin: bool,
 }
 
+/// 常驻服务启动参数（D1，设计文档 `docs/agent/plans/d1-resident-service.md`「启动」）。三个参数必须同时出现，
+/// 顺序不限，只接受空格分隔的写法；与 `--launcher-stdin`、`--admin-token-stdin` 混用是用法错误。
+/// `--launch-secret-stdin` 是必选的开关，不单独存字段：有这个变体就意味着要从 stdin 读启动密钥。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidentOptions {
+    /// 监听 `127.0.0.1:<port>`，1 到 65535。
+    pub port: u16,
+    /// 数据目录，必须是绝对路径。
+    pub data_dir: std::path::PathBuf,
+}
+
+fn parse_serve_resident(args: &[OsString]) -> Result<ResidentOptions, String> {
+    let (mut port, mut data_dir, mut secret_stdin) = (None, None, false);
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        match flag.to_str().ok_or_else(|| USAGE.to_string())? {
+            "--launch-secret-stdin" if !secret_stdin => secret_stdin = true,
+            "--port" if port.is_none() => {
+                let value = it.next().and_then(|v| v.to_str()).ok_or(USAGE)?;
+                port = Some(parse_port(value)?);
+            }
+            "--data-dir" if data_dir.is_none() => {
+                let value = std::path::PathBuf::from(it.next().ok_or(USAGE)?);
+                if !value.is_absolute() {
+                    return Err(USAGE.to_string());
+                }
+                data_dir = Some(value);
+            }
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    match (port, data_dir, secret_stdin) {
+        (Some(port), Some(data_dir), true) => Ok(ResidentOptions { port, data_dir }),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminCommand {
     Read(AdminResource, AdminOptions),
@@ -330,7 +370,7 @@ pub enum KeyCommand {
     Revoke(String),
 }
 
-const USAGE: &str = "用法: idoris [serve [--admin-token-stdin | --launcher-stdin]] | idoris admin <status|backends|models|roles|runtimes> --token-stdin | idoris key issue --spec-stdin | idoris key list | idoris key revoke <key_id> | idoris control bootstrap --spec-stdin | idoris cloud pair [--label <设备名>] | idoris cloud status | idoris cloud unpair | idoris recommend --role chat --json [--allocated-budget-bytes <u64>] | idoris models local --json | idoris setup omlx --out-dir <dir> (--endpoint <url> [--api-key-stdin] | --auto [--api-key-stdin] | --managed) [--managed-port <n>] [--bind <role>=<model>]... [--load-mode on_demand|resident] [--force] [--no-probe] | idoris setup upstream --kind openai_compat --endpoint <url> --out-dir <dir> --bind <role>=<model>... [--id <id>] [--default] [--force]";
+const USAGE: &str = "用法: idoris [serve [--admin-token-stdin | --launcher-stdin]] | idoris serve --port <n> --data-dir <绝对路径> --launch-secret-stdin | idoris admin <status|backends|models|roles|runtimes> --token-stdin | idoris key issue --spec-stdin | idoris key list | idoris key revoke <key_id> | idoris control bootstrap --spec-stdin | idoris cloud pair [--label <设备名>] | idoris cloud status | idoris cloud unpair | idoris recommend --role chat --json [--allocated-budget-bytes <u64>] | idoris models local --json | idoris setup omlx --out-dir <dir> (--endpoint <url> [--api-key-stdin] | --auto [--api-key-stdin] | --managed) [--managed-port <n>] [--bind <role>=<model>]... [--load-mode on_demand|resident] [--force] [--no-probe] | idoris setup upstream --kind openai_compat --endpoint <url> --out-dir <dir> --bind <role>=<model>... [--id <id>] [--default] [--force]";
 
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let args = args.into_iter().collect::<Vec<_>>();
@@ -350,6 +390,15 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
                 launcher_stdin: true,
                 ..ServeOptions::default()
             }))
+        }
+        // D1 常驻服务形式：只要出现新参数之一就按新形式解析；其中混进旧 flag（或任何别的东西）是用法错误。
+        [command, rest @ ..]
+            if command == "serve"
+                && rest.iter().any(|arg| {
+                    arg == "--port" || arg == "--data-dir" || arg == "--launch-secret-stdin"
+                }) =>
+        {
+            parse_serve_resident(rest).map(Command::ServeResident)
         }
         [admin, resource, option] if admin == "admin" && option == "--token-stdin" => {
             let resource = match resource.to_str() {
@@ -581,6 +630,193 @@ mod tests {
             assert_eq!(parse(&args).unwrap_err(), USAGE, "{args:?}");
         }
         assert!(USAGE.contains("--launcher-stdin"));
+    }
+
+    /// D1：三个参数齐全、顺序不限。
+    #[test]
+    fn parses_resident_serve_in_any_order() {
+        let expected = Command::ServeResident(ResidentOptions {
+            port: 18740,
+            data_dir: "/var/idoris data".into(),
+        });
+        for args in [
+            vec![
+                "serve",
+                "--port",
+                "18740",
+                "--data-dir",
+                "/var/idoris data",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--launch-secret-stdin",
+                "--data-dir",
+                "/var/idoris data",
+                "--port",
+                "18740",
+            ],
+            vec![
+                "serve",
+                "--data-dir",
+                "/var/idoris data",
+                "--launch-secret-stdin",
+                "--port",
+                "18740",
+            ],
+        ] {
+            assert_eq!(parse(&args).unwrap(), expected, "{args:?}");
+        }
+        assert_eq!(
+            parse(&[
+                "serve",
+                "--port",
+                "65535",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin"
+            ])
+            .unwrap(),
+            Command::ServeResident(ResidentOptions {
+                port: 65535,
+                data_dir: "/d".into()
+            })
+        );
+        assert!(USAGE.contains("--launch-secret-stdin"));
+    }
+
+    /// D1：缺参数、重复、`=` 写法、相对路径、端口越界、与旧 flag 混用都是用法错误。
+    #[test]
+    fn rejects_malformed_or_mixed_resident_serve() {
+        for args in [
+            vec!["serve", "--port", "1", "--data-dir", "/d"],
+            vec!["serve", "--port", "1", "--launch-secret-stdin"],
+            vec!["serve", "--data-dir", "/d", "--launch-secret-stdin"],
+            vec!["serve", "--launch-secret-stdin"],
+            vec!["serve", "--port"],
+            vec![
+                "serve",
+                "--port",
+                "0",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                "65536",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                "+1",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                " 1",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port=1",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                "1",
+                "--data-dir=/d",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                "1",
+                "--data-dir",
+                "rel/d",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                "1",
+                "--data-dir",
+                "",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                "1",
+                "--port",
+                "2",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                "1",
+                "--data-dir",
+                "/d",
+                "--data-dir",
+                "/e",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                "1",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+                "--launch-secret-stdin",
+            ],
+            vec![
+                "serve",
+                "--port",
+                "1",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+                "--launcher-stdin",
+            ],
+            vec![
+                "serve",
+                "--admin-token-stdin",
+                "--port",
+                "1",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+            ],
+            vec!["serve", "--launcher-stdin", "--launch-secret-stdin"],
+            vec![
+                "serve",
+                "--port",
+                "1",
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+                "extra",
+            ],
+            vec!["--port", "1", "--data-dir", "/d", "--launch-secret-stdin"],
+        ] {
+            assert_eq!(parse(&args).unwrap_err(), USAGE, "{args:?}");
+        }
     }
 
     #[test]

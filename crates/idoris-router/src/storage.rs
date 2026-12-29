@@ -147,6 +147,13 @@ pub enum InstanceLockError {
 /// state. `File` is opened close-on-exec, so spawned runtimes never inherit it.
 pub fn acquire_instance_lock() -> Result<std::fs::File, InstanceLockError> {
     let db_path = process_db_path().map_err(InstanceLockError::Deferred)?;
+    acquire_instance_lock_at(&db_path)
+}
+
+/// [`acquire_instance_lock`] for an explicit database path (D1 resident form: `<data_dir>/idoris.sqlite3`,
+/// no `IDORIS_DB_PATH`).
+pub fn acquire_instance_lock_at(db_path: &Path) -> Result<std::fs::File, InstanceLockError> {
+    let db_path = db_path.to_path_buf();
     if let Some(parent) = db_path.parent().filter(|path| !path.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|err| {
             InstanceLockError::Deferred(format!(

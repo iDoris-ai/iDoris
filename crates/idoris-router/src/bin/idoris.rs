@@ -229,14 +229,12 @@ async fn real_main(exit: &ExitDeadline) -> u8 {
         }
     };
     match command {
-        cli::Command::Serve(options) => match run(options, exit).await {
-            // 优雅停止的退出码：0（信号）、3（agent24d 以 `instance_conflict` 拒绝）、4（孤儿超时）。
-            Ok(code) => return code,
-            Err(message) => {
-                say_error(&format!("{}：{message}", serve_failure_label(&message)));
-                return 1;
-            }
-        },
+        cli::Command::Serve(options) => {
+            return serve_exit_code(ServeMode::Legacy(options), exit).await;
+        }
+        cli::Command::ServeResident(options) => {
+            return serve_exit_code(ServeMode::Resident(options), exit).await;
+        }
         cli::Command::Admin(cli::AdminCommand::Read(resource, options)) => {
             if let Err(message) = admin_read(resource, options).await {
                 say_error(&format!("Admin 操作失败：{message}"));
@@ -313,6 +311,17 @@ async fn real_main(exit: &ExitDeadline) -> u8 {
     0
 }
 
+/// `serve` 的退出码：优雅停止 0（信号）、3（agent24d 以 `instance_conflict` 拒绝）、4（孤儿超时）、5（自有引擎失效）；启动或停止失败 1。
+async fn serve_exit_code(mode: ServeMode, exit: &ExitDeadline) -> u8 {
+    match run(mode, exit).await {
+        Ok(code) => code,
+        Err(message) => {
+            say_error(&format!("{}：{message}", serve_failure_label(&message)));
+            1
+        }
+    }
+}
+
 /// Local operator commands of the control plane (compute service S2). Only the organization and cloud
 /// forms have an account store, so anything else is refused before the database is touched.
 fn run_control_command(command: cli::ControlCommand) -> Result<(), String> {
@@ -365,11 +374,19 @@ fn local_chat_source(
     allocated_budget_bytes: Option<u64>,
 ) -> Result<idoris_router::recommendation::LocalChatSource, String> {
     let catalog_path = config::resolve_env("IDORIS_CATALOG", "config/catalog.yaml")?;
+    local_chat_source_at(&catalog_path, allocated_budget_bytes)
+}
+
+/// [`local_chat_source`]，目录路径由调用方给（serve 已经解析过它；常驻服务形式不读 `IDORIS_CATALOG`）。
+fn local_chat_source_at(
+    catalog_path: &std::path::Path,
+    allocated_budget_bytes: Option<u64>,
+) -> Result<idoris_router::recommendation::LocalChatSource, String> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .ok_or_else(|| "HOME 未设置，无法定位 ~/.omlx/models".to_string())?;
     idoris_router::recommendation::LocalChatSource::probe(
-        &catalog_path,
+        catalog_path,
         std::path::Path::new(&home),
         allocated_budget_bytes,
     )
@@ -493,9 +510,144 @@ fn stopped_during_startup(stage: &str) -> Result<u8, String> {
     Ok(0)
 }
 
+/// `serve` 的两种启动方式。
+enum ServeMode {
+    /// 旧的三种形式（`serve`、`serve --admin-token-stdin`、`serve --launcher-stdin`）：配置全部来自 `IDORIS_*`，行为不变。
+    Legacy(cli::ServeOptions),
+    /// D1 常驻服务形式（`serve --port <n> --data-dir <abs> --launch-secret-stdin`）：不读任何 `IDORIS_*`。
+    Resident(cli::ResidentOptions),
+}
+
+/// 常驻服务形式由 `--data-dir` 派生的路径（设计文档 `docs/agent/plans/d1-resident-service.md`「启动」那张表）。
+struct ResidentPaths {
+    port: u16,
+    data_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    components_dir: std::path::PathBuf,
+}
+
+impl ResidentPaths {
+    fn new(options: cli::ResidentOptions) -> Self {
+        let data_dir = options.data_dir;
+        Self {
+            port: options.port,
+            db_path: data_dir.join("idoris.sqlite3"),
+            state_dir: data_dir.join("state"),
+            components_dir: data_dir.join("components"),
+            data_dir,
+        }
+    }
+}
+
+/// 常驻服务形式启动时的旧状态导入。旧根目录在 `$HOME` 下（内核保留 `HOME`）；没有 `HOME` 就不导入。
+fn import_legacy_state(data_dir: &std::path::Path) {
+    use idoris_router::legacy_import::{ImportOutcome, default_legacy_root, import_legacy_once};
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+        say_error("旧状态导入：HOME 未设置，跳过");
+        return;
+    };
+    let legacy_root = default_legacy_root(std::path::Path::new(&home));
+    match import_legacy_once(&legacy_root, data_dir) {
+        Ok(ImportOutcome::Skipped(_)) => {}
+        Ok(ImportOutcome::Imported {
+            db,
+            components,
+            cloud_device,
+        }) => say_error(&format!(
+            "已从旧目录导入状态：数据库 {db}，组件卡 {components}，云配对 {cloud_device}"
+        )),
+        Err(error) => say_error(&format!("旧状态导入失败，按空目录继续启动：{error}")),
+    }
+}
+
+/// 常驻服务形式每隔多久看一次父进程。
+const PARENT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 父进程是否已经不在了：变成 1（被 launchd/init 收养），或者和启动时记下的不一样。
+fn parent_gone(initial: u32, current: u32) -> bool {
+    current == 1 || current != initial
+}
+
+/// 常驻服务形式：每 [`PARENT_CHECK_INTERVAL`] 看一次 `getppid()`，父进程变了就置停止标志，走与 SIGTERM 完全相同的收尾。
+#[cfg(unix)]
+fn spawn_parent_watch(stop: StopSignal) {
+    let initial = std::os::unix::process::parent_id();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(PARENT_CHECK_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let current = std::os::unix::process::parent_id();
+            if parent_gone(initial, current) {
+                say_error(&format!(
+                    "父进程已不在（启动时 {initial}，现在 {current}）：按收到 SIGTERM 收尾"
+                ));
+                stop.raise();
+                return;
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_parent_watch(_stop: StopSignal) {}
+
+/// 常驻服务形式的启动密钥：stdin 上一行「64 位小写十六进制 + LF」。复用 launcher 帧的读取限制（读到第一个 LF 就停、
+/// 总长上限 [`launcher_frame::MAX_FRAME_BYTES`]、[`launcher_frame::FRAME_READ_TIMEOUT`] 内读完）；`cancel()` 为真（停止信号到了）
+/// 就放弃，返回 `Ok(None)`。错误信息是固定文案，不回显密钥内容。
+fn read_launch_secret_or_cancel<F>(
+    read: F,
+    timeout: Duration,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<AdminSessionToken>, String>
+where
+    F: FnOnce() -> Result<AdminSessionToken, String> + Send + 'static,
+{
+    match launcher_frame::wait_on_thread("idoris-launch-secret", read, timeout, cancel) {
+        launcher_frame::Waited::Done(result) => result.map(Some),
+        launcher_frame::Waited::Cancelled => Ok(None),
+        launcher_frame::Waited::TimedOut => Err(LAUNCH_SECRET_TIMEOUT.to_string()),
+        launcher_frame::Waited::Disconnected => Err(LAUNCH_SECRET_INVALID.to_string()),
+    }
+}
+
+const LAUNCH_SECRET_INVALID: &str =
+    "用法错误：--launch-secret-stdin 要求 stdin 上一行 64 位小写十六进制的启动密钥（以 LF 结尾）";
+const LAUNCH_SECRET_TIMEOUT: &str = "等待 stdin 上的启动密钥超时";
+
+fn read_launch_secret(reader: &mut impl std::io::BufRead) -> Result<AdminSessionToken, String> {
+    let line =
+        launcher_frame::read_frame_line(reader).map_err(|_| LAUNCH_SECRET_INVALID.to_string())?;
+    AdminSessionToken::from_launcher_secret(&line).map_err(|_| LAUNCH_SECRET_INVALID.to_string())
+}
+
+/// 常驻服务形式只监听一个端口：`/admin` 与 `/admin/…` 交给 Admin（含它自己的 404），其余交给数据面（含它自己的回退）。
+/// 两个 Router 各有 `fallback`，不能 `merge`，所以按路径前缀分派；请求扩展（`ConnectInfo` 等）原样透传。
+fn single_port_app(data: axum::Router, admin: axum::Router) -> axum::Router {
+    use tower::ServiceExt;
+    axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let target = if is_admin_path(request.uri().path()) {
+            admin.clone()
+        } else {
+            data.clone()
+        };
+        async move {
+            match target.oneshot(request).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            }
+        }
+    })
+}
+
+fn is_admin_path(path: &str) -> bool {
+    path == "/admin" || path.starts_with("/admin/")
+}
+
 /// 返回优雅停止的退出码（接口规范 §2.7.5）：信号 0，`instance_conflict` 3，孤儿超时 4；启动或停止失败是 `Err`（退出码 1）。
 /// `exit_deadline` 记下整个进程必须退出的时刻（走了停止流程才有），`main` 拆运行时时按它算还剩多少时间。
-async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result<u8, String> {
+async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String> {
     // SIGINT 与 SIGTERM 的处理器启动一开始就注册（勘误十二，L6），不是等停止流程第一次被 poll：`select!` 在更靠前的来源已经就绪时不 poll
     // 信号那个分支，处理器那时还没装的话，之后到的 SIGTERM 按默认动作直接杀死进程，不走优雅停止，自己拉起的引擎也来不及收尾。
     // 注册之后到的信号被记下；启动期间那些阻塞的等待（组件目录的锁、launcher 的启动帧、Admin token）每一小段看一眼它（H1），
@@ -503,39 +655,81 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
     let stop = StopSignal::install()
         .map_err(|error| format!("无法注册 SIGINT/SIGTERM 处理器：{error}"))?;
     let stop_requested = || stop.is_set();
+    let (options, resident) = match mode {
+        ServeMode::Legacy(options) => (options, None),
+        ServeMode::Resident(options) => (
+            cli::ServeOptions::default(),
+            Some(ResidentPaths::new(options)),
+        ),
+    };
+    if let Some(paths) = &resident {
+        // 父进程（Agent24 内核）不在了就收尾：和 SIGTERM 同一个停止标志，启动期间的等待也看得到。
+        spawn_parent_watch(stop.clone());
+        // 引擎管理器与 oMLX 加载围栏共用的状态根：`<data_dir>/state`，不看 `IDORIS_STATE_DIR`/`HOME`。
+        idoris_upstream::engine::set_process_state_dir(paths.state_dir.clone());
+        // 旧状态导入（设计文档「旧状态导入」）：在打开数据库、读组件目录之前同步完成；失败只记一行日志，当作空目录继续。
+        import_legacy_state(&paths.data_dir);
+    }
     // 接口规范 §2.7.3：`started_at_ms` 是 iDoris 开始 `run()` 时的 Unix 毫秒（墙钟），发现文件与 `/health` 用同一个值。
     let started_at_ms = readiness::unix_millis_now();
     // 接口规范 §2.1：`instance_nonce` 每次启动一个，CSPRNG 取 256 位。秘密：只在这个进程的内存和发现文件里，
     // 不放进 `AppState`（所以 `/health`、Admin 没有任何路径能读到它），不进日志和错误信息。
     let mut instance_nonce = InstanceNonce::generate().map_err(|error| error.to_string())?;
-    let allocated_budget_bytes =
-        parse_allocated_budget(std::env::var_os(ALLOCATED_BUDGET_ENV).as_deref())?;
-    let port =
-        parse_port(std::env::var("IDORIS_PORT").ok().as_deref()).map_err(|err| err.to_string())?;
-    let admin_port = match std::env::var(ADMIN_PORT_ENV) {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(format!("{ADMIN_PORT_ENV} 不是有效的 Unicode"));
+    // 常驻服务形式：预算自己算（加载账本、oMLX 的 `--memory-guard-gb`）；推荐接口仍传 `None`（不扣 1 GB 余量）。
+    // 旧形式两处用的都是 `IDORIS_ALLOCATED_BUDGET_BYTES`，不变。
+    let (allocated_budget_bytes, recommendation_budget_bytes) = match &resident {
+        Some(_) => (
+            idoris_router::host_budget::self_computed_budget_bytes(),
+            None,
+        ),
+        None => {
+            let bytes = parse_allocated_budget(std::env::var_os(ALLOCATED_BUDGET_ENV).as_deref())?;
+            (bytes, bytes)
         }
     };
-    let admin_bind =
-        AdminBindConfig::parse(admin_port.as_deref()).map_err(|err| err.to_string())?;
-    let deploy_mode =
-        profile::deploy_mode_from_env(std::env::var("IDORIS_DEPLOY_MODE").ok().as_deref());
-    // Compute-service deployment form (S1). Unset = exactly the pre-S1 behaviour. Unlike
-    // IDORIS_DEPLOY_MODE this variable is strict: an unknown value, a non-Unicode value or a form
-    // that conflicts with the deploy mode stops start-up instead of being guessed.
-    let form_raw = match std::env::var(StartupForm::ENV_VAR) {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(format!("{} 不是有效的 Unicode", StartupForm::ENV_VAR));
+    let (port, admin_bind) = match &resident {
+        // 单端口：没有 Admin 监听，`/admin` 并到数据面上。
+        Some(paths) => (paths.port, None),
+        None => {
+            let port = parse_port(std::env::var("IDORIS_PORT").ok().as_deref())
+                .map_err(|err| err.to_string())?;
+            let admin_port = match std::env::var(ADMIN_PORT_ENV) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!("{ADMIN_PORT_ENV} 不是有效的 Unicode"));
+                }
+            };
+            let admin_bind =
+                AdminBindConfig::parse(admin_port.as_deref()).map_err(|err| err.to_string())?;
+            (port, Some(admin_bind))
         }
     };
-    let startup_form = StartupForm::from_env_value(deploy_mode, form_raw.as_deref())
-        .map_err(|err| format!("{} 无效：{err}", StartupForm::ENV_VAR))?;
-    let dev_no_key_enabled = env_flag("IDORIS_DEV_NO_KEY");
+    let (deploy_mode, startup_form) = match &resident {
+        // 部署形态固定 personal（等同旧形式不设 `IDORIS_DEPLOY_MODE`、`IDORIS_FORM`）。
+        Some(_) => (
+            idoris_contracts::DeployMode::Personal,
+            StartupForm::legacy(idoris_contracts::DeployMode::Personal),
+        ),
+        None => {
+            let deploy_mode =
+                profile::deploy_mode_from_env(std::env::var("IDORIS_DEPLOY_MODE").ok().as_deref());
+            // Compute-service deployment form (S1). Unset = exactly the pre-S1 behaviour. Unlike
+            // IDORIS_DEPLOY_MODE this variable is strict: an unknown value, a non-Unicode value or a form
+            // that conflicts with the deploy mode stops start-up instead of being guessed.
+            let form_raw = match std::env::var(StartupForm::ENV_VAR) {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!("{} 不是有效的 Unicode", StartupForm::ENV_VAR));
+                }
+            };
+            let startup_form = StartupForm::from_env_value(deploy_mode, form_raw.as_deref())
+                .map_err(|err| format!("{} 无效：{err}", StartupForm::ENV_VAR))?;
+            (deploy_mode, startup_form)
+        }
+    };
+    let dev_no_key_enabled = resident.is_none() && env_flag("IDORIS_DEV_NO_KEY");
     // Compute service S5: the cloud form may listen on an explicit unicast address (the public configuration is
     // checked below once the ingress configuration is loaded). Every other form still parses `IDORIS_BIND_HOST`
     // with `parse_bind_host`: loopback, or a Tailscale tailnet address. Non-cloud forms are not loopback-only.
@@ -543,42 +737,71 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
     if cloud && dev_no_key_enabled {
         return Err("IDORIS_DEV_NO_KEY=1 在云形态下不允许：云入口没有免密钥的路径".to_string());
     }
-    let bind_host_raw = std::env::var(BIND_HOST_ENV).ok();
-    let bind_host = if cloud {
-        parse_cloud_bind_host(bind_host_raw.as_deref(), BIND_HOST_ENV)?
+    let bind_host = if resident.is_some() {
+        BIND_HOST
     } else {
-        parse_bind_host(bind_host_raw.as_deref())?
+        let bind_host_raw = std::env::var(BIND_HOST_ENV).ok();
+        if cloud {
+            parse_cloud_bind_host(bind_host_raw.as_deref(), BIND_HOST_ENV)?
+        } else {
+            parse_bind_host(bind_host_raw.as_deref())?
+        }
     };
 
-    let components_dir_raw =
-        config::resolve_env("IDORIS_COMPONENTS_DIR", components::DEFAULT_COMPONENTS_DIR)?;
-    // 与 `idoris setup` 的校验共用同一个取值与同一个 `dev-mock` 条件。
-    let allow_mock = components::allow_mock_from_env();
-    let lock_wait = components_lock_wait()?;
+    let (components_dir_raw, allow_mock, lock_wait) = match &resident {
+        Some(paths) => (
+            paths.components_dir.clone(),
+            false,
+            components::DIR_LOCK_WAIT,
+        ),
+        None => (
+            config::resolve_env("IDORIS_COMPONENTS_DIR", components::DEFAULT_COMPONENTS_DIR)?,
+            // 与 `idoris setup` 的校验共用同一个取值与同一个 `dev-mock` 条件。
+            components::allow_mock_from_env(),
+            components_lock_wait()?,
+        ),
+    };
     // 接口规范 §2.7.3、§2.7.8（勘误十二（5））：组件目录的 canonical 路径在这里**只确定一次**（`components::canonical_components_dir`），
     // 对它加共享锁（与 `idoris setup` 的独占锁同一把：不会读到 setup 落盘到一半的卡集合）、相对锁住的目录读卡、发布给 launcher 的
     // `launch.components_dir` 用的都是这同一个结果。
-    let (components_dir, cards) = match load_serve_components(&components_dir_raw, |canonical| {
-        components::load_components_locked_cancellable(
-            canonical,
-            allow_mock,
-            lock_wait,
-            None,
-            &stop_requested,
-        )
-    }) {
-        Ok(loaded) => loaded,
-        // 等 `idoris setup` 放开目录锁的时候收到停止信号（H1）：不等锁等完（最长 30 秒，可配到 10 分钟），launcher 17 秒就 SIGKILL。
-        Err(ServeLoadError::Cancelled) => return stopped_during_startup("等组件目录的锁"),
-        Err(ServeLoadError::Failed(message)) => return Err(message),
+    // 常驻服务形式：组件目录还没有（没有可导入的旧状态，首次配置还没做）就按空目录启动，不替它建目录。
+    let resident_without_components = resident.is_some() && !components_dir_raw.exists();
+    if resident_without_components {
+        say_error(&format!(
+            "组件目录 \"{}\" 还不存在：按空目录启动",
+            components_dir_raw.display()
+        ));
+    }
+    let (components_dir, cards) = if resident_without_components {
+        (components_dir_raw.clone(), Vec::new())
+    } else {
+        match load_serve_components(&components_dir_raw, |canonical| {
+            components::load_components_locked_cancellable(
+                canonical,
+                allow_mock,
+                lock_wait,
+                None,
+                &stop_requested,
+            )
+        }) {
+            Ok(loaded) => loaded,
+            // 等 `idoris setup` 放开目录锁的时候收到停止信号（H1）：不等锁等完（最长 30 秒，可配到 10 分钟），launcher 17 秒就 SIGKILL。
+            Err(ServeLoadError::Cancelled) => return stopped_during_startup("等组件目录的锁"),
+            Err(ServeLoadError::Failed(message)) => return Err(message),
+        }
     };
-    let subscription_config = SubscriptionConfig::snapshot(
-        std::env::var("IDORIS_DEPLOY_MODE").ok().as_deref(),
-        std::env::var("IDORIS_ENABLE_SUBSCRIPTION").ok().as_deref(),
-        std::env::var("IDORIS_DISABLE_SUBSCRIPTION").ok().as_deref(),
-        std::env::var("IDORIS_SUBSCRIPTION_SANDBOX").ok().as_deref(),
-        std::env::var("IDORIS_SUBSCRIPTION_CLI").ok().as_deref(),
-    );
+    // 常驻服务形式：订阅与旧形式不设任何环境变量时一致。
+    let subscription_config = if resident.is_some() {
+        SubscriptionConfig::snapshot(None, None, None, None, None)
+    } else {
+        SubscriptionConfig::snapshot(
+            std::env::var("IDORIS_DEPLOY_MODE").ok().as_deref(),
+            std::env::var("IDORIS_ENABLE_SUBSCRIPTION").ok().as_deref(),
+            std::env::var("IDORIS_DISABLE_SUBSCRIPTION").ok().as_deref(),
+            std::env::var("IDORIS_SUBSCRIPTION_SANDBOX").ok().as_deref(),
+            std::env::var("IDORIS_SUBSCRIPTION_CLI").ok().as_deref(),
+        )
+    };
     let mut subscriptions = SubscriptionRuntimeRegistry::default();
     let mut active_cards = Vec::with_capacity(cards.len());
     for card in cards {
@@ -604,7 +827,13 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
     let upstream_plans = readiness::plan_upstreams(&cards).map_err(|error| error.to_string())?;
     // 接口规范 §2.7.6：声明了 `idoris_managed` 的卡由引擎管理器托管。托管卡的 endpoint、引擎种类、端口也是卡校验，
     // 排在实例锁之前；没有托管卡时这一整块都不参与，行为与 v0.5.0 字节级一致。
-    let managed = ManagedEngines::plan(&upstream_plans)?;
+    let managed = ManagedEngines::plan(
+        &upstream_plans,
+        match &resident {
+            Some(paths) => Some(paths.state_dir.clone()),
+            None => discovery::resolve_state_dir(),
+        },
+    )?;
     let health_state = readiness::HealthState::with_upstreams(
         started_at_ms,
         upstream_plans
@@ -614,10 +843,13 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
     );
 
     // Load once and retain the validated policy for both execution paths.
-    let routing_policy_path = config::resolve_env(
-        "IDORIS_ROUTING_POLICY",
-        routing_policy::DEFAULT_ROUTING_POLICY_PATH,
-    )?;
+    let routing_policy_path = match &resident {
+        Some(_) => config::bundled_path(routing_policy::DEFAULT_ROUTING_POLICY_PATH)?,
+        None => config::resolve_env(
+            "IDORIS_ROUTING_POLICY",
+            routing_policy::DEFAULT_ROUTING_POLICY_PATH,
+        )?,
+    };
     let routing_policy =
         routing_policy::load_routing_policy(&routing_policy_path).map_err(|err| {
             format!(
@@ -626,13 +858,20 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
             )
         })?;
 
-    let local_runtime_path = config::optional_env_path("IDORIS_LOCAL_RUNTIME_CONFIG")?;
+    let local_runtime_path = match &resident {
+        Some(_) => None,
+        None => config::optional_env_path("IDORIS_LOCAL_RUNTIME_CONFIG")?,
+    };
     let local_runtime_configs = runtime_launch_config::load(local_runtime_path.as_deref())?;
     // Held until `run` returns (the OS also frees it on any exit). Taken after
     // config validation but before runtimes spawn or ports bind. Non-contention
     // errors (e.g. unusable DB dir) are left for storage bootstrap to report
     // with its established precedence.
-    let _instance_lock = match storage::acquire_instance_lock() {
+    let acquire_instance_lock = || match &resident {
+        Some(paths) => storage::acquire_instance_lock_at(&paths.db_path),
+        None => storage::acquire_instance_lock(),
+    };
+    let _instance_lock = match acquire_instance_lock() {
         Ok(lock) => Some(lock),
         Err(storage::InstanceLockError::Held(db)) => {
             say_error(&format!(
@@ -644,34 +883,54 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
         Err(storage::InstanceLockError::Deferred(_)) => None,
         Err(storage::InstanceLockError::Other(message)) => return Err(message),
     };
-    let remote_kill_switch = env_flag("IDORIS_REMOTE_KILL_SWITCH");
+    let remote_kill_switch = resident.is_none() && env_flag("IDORIS_REMOTE_KILL_SWITCH");
     // 有托管卡时，Supervisor 要等托管引擎落定（就绪，或终局的失败）才能创建（它在创建时对引擎采样一次，引擎还没好就会把启动错误粘滞住）：
     // 这里只做不启动任何任务的校验，完整的 Router（含 Supervisor）在启动门控完成时才创建并替换上去（接口规范 §2.7.6）。
     // 规范勘误十二（3）：对**原始卡集**一次完整校验本地 runtime 配置，并解析适配器的环境参数（`IDORIS_LOAD_TIMEOUT_S`）：都在启动引擎、
     // 发布发现文件、登记之前，非法值一律启动失败，不随引擎是否就绪而不同。门控放行时用解析好的参数建适配器，不再读环境。
     let (runtimes, adapter_params) = if managed.is_some() {
         RuntimeRegistry::validate_local_configs(&cards, &local_runtime_configs)?;
-        let params = RuntimeRegistry::resolve_adapter_params(&cards, &local_runtime_configs)?;
+        // 常驻服务形式：加载期限用默认的 180 秒，不读 `IDORIS_LOAD_TIMEOUT_S`。
+        let params = match &resident {
+            Some(_) => RuntimeRegistry::validate_adapter_params(
+                &cards,
+                &local_runtime_configs,
+                idoris_upstream::factory::AdapterParams::default(),
+            )?,
+            None => RuntimeRegistry::resolve_adapter_params(&cards, &local_runtime_configs)?,
+        };
         (RuntimeRegistry::default(), params)
     } else {
-        let runtimes = RuntimeRegistry::spawn_with_local_configs_budget_and_kill_switch(
-            &cards,
-            &local_runtime_configs,
-            allocated_budget_bytes,
-            remote_kill_switch,
-        )?;
+        let runtimes = match &resident {
+            Some(_) => RuntimeRegistry::spawn_with_adapter_params(
+                &cards,
+                &local_runtime_configs,
+                allocated_budget_bytes,
+                remote_kill_switch,
+                &idoris_upstream::factory::AdapterParams::default(),
+            )?,
+            None => RuntimeRegistry::spawn_with_local_configs_budget_and_kill_switch(
+                &cards,
+                &local_runtime_configs,
+                allocated_budget_bytes,
+                remote_kill_switch,
+            )?,
+        };
         (runtimes, idoris_upstream::factory::AdapterParams::default())
     };
     // Preserve startup-gate precedence: component/policy/runtime validation
     // (including subscription authorization and fixed card gates) must fail
     // before tenant storage/config bootstrap can surface a later error.
-    let persistent = storage::bootstrap_process_with_form(startup_form)
-        .map_err(|err| format!("无法初始化持久化存储：{err}"))?;
+    let persistent = match &resident {
+        Some(paths) => storage::bootstrap_with_form(&paths.db_path, None, startup_form),
+        None => storage::bootstrap_process_with_form(startup_form),
+    }
+    .map_err(|err| format!("无法初始化持久化存储：{err}"))?;
     // Never run without the lock: if the early attempt was deferred, retry
     // now that storage is known to be usable.
     let _instance_lock = match _instance_lock {
         Some(lock) => lock,
-        None => storage::acquire_instance_lock().map_err(|err| match err {
+        None => acquire_instance_lock().map_err(|err| match err {
             storage::InstanceLockError::Held(db) => {
                 format!("已有 iDoris 实例在使用同一数据库 {}", db.display())
             }
@@ -693,6 +952,14 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
     }
     let mut virtual_key_authenticator =
         VirtualKeyAuthenticator::new(persistent.virtual_keys.clone());
+    // 常驻服务形式的启动密钥：数据面与 `/admin/*` 共用这一个槽。端口绑定之后才从 stdin 读到它，读到之前对外不服务；
+    // 槽里先放一个随机值占位（谁也不知道它）。
+    let launch_secret = resident
+        .as_ref()
+        .map(|_| SharedAdminToken::new(AdminSessionToken::mint()));
+    if let Some(slot) = &launch_secret {
+        virtual_key_authenticator = virtual_key_authenticator.with_launch_secret(slot.clone());
+    }
     // Compute service S2 (organization and cloud forms only: the account store exists only there). The gate makes
     // revocation immediate on the data plane; the control plane serves `/control/v1`. In the personal form and in
     // legacy tenant deployments `persistent.accounts` is `None` and neither is installed.
@@ -711,7 +978,10 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
     // The cloud ingress authenticates with the very same authenticator (virtual keys + the account gate).
     let ingress_authenticator = cloud.then(|| virtual_key_authenticator.clone());
 
-    let catalog_path = config::resolve_env("IDORIS_CATALOG", "config/catalog.yaml")?;
+    let catalog_path = match &resident {
+        Some(_) => config::bundled_path("config/catalog.yaml")?,
+        None => config::resolve_env("IDORIS_CATALOG", "config/catalog.yaml")?,
+    };
     // 目录与主机事实现在就读（读错是启动失败，顺序不变）；provider 依赖 Supervisor 表，有托管卡时在门控完成时才建。
     let capabilities_inputs = match host_facts::current_host_facts() {
         Ok(facts) => {
@@ -736,14 +1006,14 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
         capabilities_inputs.take().map(|(catalog, facts)| {
             Arc::new(
                 LiveCapabilitiesProvider::new(catalog, facts, runtimes.clone())
-                    .with_allocated_budget_bytes(allocated_budget_bytes),
+                    .with_allocated_budget_bytes(recommendation_budget_bytes),
             ) as Arc<dyn CapabilitiesProvider>
         })
     };
 
     // 接口规范 §2.9 的只读推荐 / 本地模型列表。探测不到（没有 HOME、探不到内存）只让这两条路由返回 503，
     // 不影响其他功能。
-    let local_chat = match local_chat_source(allocated_budget_bytes) {
+    let local_chat = match local_chat_source_at(&catalog_path, recommendation_budget_bytes) {
         Ok(source) => Some(Arc::new(source)),
         Err(error) => {
             say_error(&format!("recommendation unavailable: {error}"));
@@ -796,13 +1066,18 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
         .filter(|tenant| tenant.policy.handles_child_data())
         .count();
     let mut state = state;
-    state.cloud =
-        idoris_router::cloud::CloudUpstream::from_env_for_form(&startup_form, &ingress_tenants)?;
+    // 常驻服务形式（personal）：不读云上游、云端档的环境变量，两者都没有。
+    if resident.is_none() {
+        state.cloud = idoris_router::cloud::CloudUpstream::from_env_for_form(
+            &startup_form,
+            &ingress_tenants,
+        )?;
+    }
     state.control = control;
     // idoris.ai/api cloud tier (S7): default off. Unset (`IDORIS_CLOUD_TIER_CONFIG`) = nothing is read, opened or sent and
     // every existing behaviour is byte-for-byte as before. Set = the local node may fall back to the cloud for requests
     // that are `any`, explicitly consented and not servable locally. No network request is made at start-up.
-    {
+    if resident.is_none() {
         let local_key_probe: Arc<dyn idoris_router::cloud_tier::LocalSecretProbe> = Arc::new(
             idoris_router::cloud_tier::VirtualKeyProbe(persistent.virtual_keys.clone()),
         );
@@ -871,46 +1146,78 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
     // ChatProxy::set_breakers_enabled.
     state
         .proxy
-        .set_breakers_enabled(env_flag("IDORIS_PROVIDER_BREAKER"));
+        .set_breakers_enabled(resident.is_none() && env_flag("IDORIS_PROVIDER_BREAKER"));
 
     // The listen plan is the single source of both listen addresses; Admin v0 stays on loopback whatever the data
     // plane binds (compute service S5).
-    let plan = ListenPlan::new(bind_host, port, admin_bind)?;
-    let addr = plan.data;
+    // 常驻服务形式只有 `127.0.0.1:<port>` 一个监听（`admin_bind` 是 `None`）。
+    let (addr, admin_addr) = match admin_bind {
+        Some(admin_bind) => {
+            let plan = ListenPlan::new(bind_host, port, admin_bind)?;
+            (plan.data, Some(plan.admin))
+        }
+        None => (std::net::SocketAddr::new(bind_host, port), None),
+    };
     let data_listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|err| format!("无法绑定 {addr}：{err}"))?;
-    let admin_listener = tokio::net::TcpListener::bind(plan.admin)
-        .await
-        .map_err(|err| format!("无法绑定 Admin {}：{err}", plan.admin))?;
+    let admin_listener = match admin_addr {
+        Some(admin_addr) => Some(
+            tokio::net::TcpListener::bind(admin_addr)
+                .await
+                .map_err(|err| format!("无法绑定 Admin {admin_addr}：{err}"))?,
+        ),
+        None => None,
+    };
     // 请求的端口可以是 0（接口规范 §2.7.2）：实际端口只以绑定之后的 `local_addr()` 为准。
     // 这里不再打印请求地址（会打出 `:0`）；实际地址由 `serve_bound_with_hooks` 打印。stdout 不属于契约。
     let data_port = data_listener
         .local_addr()
         .map_err(|err| format!("无法读取 data listener 地址：{err}"))?
         .port();
-    let admin_actual_port = admin_listener
-        .local_addr()
-        .map_err(|err| format!("无法读取 Admin listener 地址：{err}"))?
-        .port();
+    let admin_actual_port = match &admin_listener {
+        Some(listener) => listener
+            .local_addr()
+            .map_err(|err| format!("无法读取 Admin listener 地址：{err}"))?
+            .port(),
+        None => data_port,
+    };
     // stdin 在端口绑定之后、对外服务之前读：帧无效（或超时）在服务任何请求之前以退出码 1 退出，
     // 且只输出固定文案，绝不回显字段值。读取位置与旧的 65 字节帧相同。
     // 读 stdin 的这两处等待（帧至多 10 秒，Admin token 也是）也能被停止信号打断（H1）：launcher 还没写、或者就是不写的时候，SIGTERM 不用等读超时。
-    let (admin_token, launcher): (AdminSessionToken, LauncherConfig) = if options.launcher_stdin {
-        match launcher_frame::read_launcher_frame_from_stdin_or_cancel(&stop_requested)
-            .map_err(|error| error.to_string())?
-        {
-            Some(frame) => frame.split(),
-            None => return stopped_during_startup("等 launcher 的启动帧"),
-        }
-    } else if options.admin_token_stdin {
-        match read_admin_token_from_stdin_or_cancel(&stop_requested)? {
-            Some(token) => (token, LauncherConfig::default()),
-            None => return stopped_during_startup("等 Admin session token"),
-        }
-    } else {
-        (AdminSessionToken::mint(), LauncherConfig::default())
-    };
+    // 常驻服务形式：stdin 上是启动密钥（一行 64 位小写 hex），没有发现文件、不登记，引擎 `stop_on_exit` 是 `owned`（缺省）。
+    let (admin_token, launcher): (SharedAdminToken, LauncherConfig) =
+        if let Some(slot) = &launch_secret {
+            match read_launch_secret_or_cancel(
+                || read_launch_secret(&mut std::io::stdin().lock()),
+                launcher_frame::FRAME_READ_TIMEOUT,
+                &stop_requested,
+            )? {
+                Some(secret) => {
+                    slot.replace(secret);
+                    (slot.clone(), LauncherConfig::default())
+                }
+                None => return stopped_during_startup("等 stdin 上的启动密钥"),
+            }
+        } else {
+            let (admin_token, launcher): (AdminSessionToken, LauncherConfig) =
+                if options.launcher_stdin {
+                    match launcher_frame::read_launcher_frame_from_stdin_or_cancel(&stop_requested)
+                        .map_err(|error| error.to_string())?
+                    {
+                        Some(frame) => frame.split(),
+                        None => return stopped_during_startup("等 launcher 的启动帧"),
+                    }
+                } else if options.admin_token_stdin {
+                    match read_admin_token_from_stdin_or_cancel(&stop_requested)? {
+                        Some(token) => (token, LauncherConfig::default()),
+                        None => return stopped_during_startup("等 Admin session token"),
+                    }
+                } else {
+                    (AdminSessionToken::mint(), LauncherConfig::default())
+                };
+            (SharedAdminToken::new(admin_token), launcher)
+        };
     // 帧的 `instance_nonce`：规范约定只给确定性测试用、生产不给这个字段，但代码不拒绝，给了就用它；
     // 没给就用上面生成的那个。
     if let Some(nonce) = launcher.instance_nonce {
@@ -924,8 +1231,7 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
         None => None,
     };
     let instance_id = state.instance_id.clone();
-    // Admin token 放进一个共享的槽：登记会话里 agent24d 可以用 `set_admin_token` 原子替换它（接口规范 §2.10.6）。
-    let admin_token = SharedAdminToken::new(admin_token);
+    // Admin token 在一个共享的槽里（上面建好）：登记会话里 agent24d 可以用 `set_admin_token` 原子替换它（接口规范 §2.10.6）。
     // 发现文件的内容只组装一次：启动时的发布、运行期的自愈、`register` 帧里的实例标识用的是同一份，所以永远一致。
     let discovery_record: Option<Arc<discovery::DiscoveryRecord>> = match &discovery_target {
         Some(_) => Some(Arc::new(discovery::DiscoveryRecord {
@@ -1166,8 +1472,20 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
             .await;
         }
     };
-    let served = match bodies {
-        Some((data, admin)) => {
+    let served = match (bodies, admin_listener) {
+        // 常驻服务形式：单端口，数据面与 Admin 按路径前缀分派。
+        (bodies, None) => {
+            let subscriptions = state.subscriptions.clone();
+            let app = match bodies {
+                Some((data, admin)) => single_port_app(data.router(), admin.router()),
+                None => single_port_app(
+                    build_app(state.clone()),
+                    build_admin_app_with_token(state, admin_token),
+                ),
+            };
+            serve_single_port(data_listener, app, subscriptions, shutdown_signal).await
+        }
+        (Some((data, admin)), Some(admin_listener)) => {
             serve_apps_with_hooks(
                 data_listener,
                 admin_listener,
@@ -1181,7 +1499,7 @@ async fn run(options: cli::ServeOptions, exit_deadline: &ExitDeadline) -> Result
             )
             .await
         }
-        None => {
+        (None, Some(admin_listener)) => {
             serve_bound_with_hooks(
                 data_listener,
                 admin_listener,
@@ -1317,13 +1635,17 @@ struct ManagedEngines {
 
 impl ManagedEngines {
     /// 校验托管卡（endpoint 形状、引擎种类、端口不重复）与状态目录。出错是启动失败。
-    fn plan(upstreams: &[readiness::UpstreamPlan]) -> Result<Option<Self>, String> {
+    /// `state_dir`：旧形式是 [`discovery::resolve_state_dir`]，常驻服务形式是 `<data_dir>/state`。
+    fn plan(
+        upstreams: &[readiness::UpstreamPlan],
+        state_dir: Option<std::path::PathBuf>,
+    ) -> Result<Option<Self>, String> {
         let plans = lifecycle::plan_managed(upstreams).map_err(|error| error.to_string())?;
         if plans.is_empty() {
             return Ok(None);
         }
         // 所有权记录、引擎日志、oMLX 自己的 base、加载围栏都在状态目录下：没有它就没法托管。
-        let state_dir = discovery::resolve_state_dir().ok_or_else(|| {
+        let state_dir = state_dir.ok_or_else(|| {
             "托管引擎需要状态目录：请设置绝对路径的 IDORIS_STATE_DIR（或绝对路径的 HOME）"
                 .to_string()
         })?;
@@ -1658,6 +1980,68 @@ where
     .await
 }
 
+/// 常驻服务形式的单端口服务：一个监听、一个服务体（[`single_port_app`]）。排空、订阅收尾与 [`serve_apps_with_hooks`] 相同；
+/// 没有发现文件，所以没有钩子。
+async fn serve_single_port<S>(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    subscriptions: SubscriptionRuntimeRegistry,
+    shutdown_signal: S,
+) -> Result<(), String>
+where
+    S: Future<Output = ()>,
+{
+    let addr = listener
+        .local_addr()
+        .map_err(|err| format!("无法读取 data listener 地址：{err}"))?;
+    let shutdown = CancellationToken::new();
+    let listener = WriteTimeoutListener::new(
+        ConnectionListener::new(listener, shutdown.clone())
+            .map_err(|err| format!("无法启动连接监视器：{err}"))?,
+        DEFAULT_WRITE_TIMEOUT,
+    );
+    say(
+        std::io::stdout(),
+        &format!("idoris listening on http://{addr}（Admin 在同一端口的 /admin）"),
+    );
+    let server_shutdown = shutdown.clone();
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<ConnectionInfo>(),
+    )
+    .with_graceful_shutdown(async move { server_shutdown.cancelled().await })
+    .into_future();
+    tokio::pin!(server, shutdown_signal);
+    let exited = tokio::select! {
+        biased;
+        result = &mut server => Some(result),
+        _ = &mut shutdown_signal => None,
+    };
+    shutdown.cancel();
+    let drain = async {
+        let server_result = match exited {
+            None => server
+                .await
+                .map_err(|err| format!("data server error: {err}")),
+            Some(Ok(())) => Err("data server exited unexpectedly".to_string()),
+            Some(Err(err)) => Err(format!("data server error: {err}")),
+        };
+        let subscription_result = subscriptions
+            .shutdown_all()
+            .await
+            .map_err(|error| format!("subscription shutdown failed: {error}"));
+        match (server_result, subscription_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(server), Ok(())) => Err(server),
+            (Ok(()), Err(subscription)) => Err(subscription),
+            (Err(server), Err(subscription)) => Err(format!("{server}; {subscription}")),
+        }
+    };
+    tokio::time::timeout(SHUTDOWN_GRACE, drain)
+        .await
+        .unwrap_or_else(|_| Err(shutdown_timeout_message()))
+}
+
 /// 与 [`serve_bound_with_hooks`] 一样，只是服务体由调用方给：有托管卡时是两个 [`SwapApp::router`]（启动期服务
 /// 「starting 体」，引擎就绪之后换成完整的 Router，接口规范 §2.7.6）。
 async fn serve_apps_with_hooks<S>(
@@ -1794,6 +2178,93 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
     };
+
+    /// D1：父进程变成 1，或与启动时记下的不同，都算父进程不在了。
+    #[test]
+    fn parent_gone_when_reparented_or_changed() {
+        assert!(!parent_gone(4242, 4242));
+        assert!(parent_gone(4242, 1));
+        assert!(parent_gone(4242, 4243));
+        assert!(parent_gone(1, 1));
+    }
+
+    /// D1 单端口：只有 `/admin` 与 `/admin/…` 交给 Admin。
+    #[test]
+    fn only_the_admin_prefix_goes_to_admin() {
+        for path in ["/admin", "/admin/", "/admin/api/v1/status", "/admin/x"] {
+            assert!(is_admin_path(path), "{path}");
+        }
+        for path in ["/", "/health", "/administrator", "/v1/admin/x", "/adminx"] {
+            assert!(!is_admin_path(path), "{path}");
+        }
+    }
+
+    /// D1 单端口：两边的回退各自生效，`/admin/*` 下没有的路径是 Admin 的 404，其余落到数据面。
+    #[tokio::test]
+    async fn single_port_app_dispatches_by_prefix_and_keeps_both_fallbacks() {
+        use tower::ServiceExt;
+        let data = axum::Router::new()
+            .route("/health", axum::routing::get(|| async { "data-health" }))
+            .fallback(|| async { (axum::http::StatusCode::IM_A_TEAPOT, "data-fallback") });
+        let admin = axum::Router::new()
+            .route("/admin/", axum::routing::get(|| async { "admin-console" }))
+            .fallback(axum::http::StatusCode::NOT_FOUND);
+        let app = single_port_app(data, admin);
+        for (uri, status) in [
+            ("/health", 200),
+            ("/v1/models", 418),
+            ("/administrator", 418),
+            ("/admin/", 200),
+            ("/admin/nope", 404),
+            ("/admin", 404),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status, "{uri}");
+        }
+    }
+
+    /// D1 启动密钥：一行 64 位小写 hex；其余一律是同一句固定文案，不回显内容。
+    #[test]
+    fn launch_secret_line_is_64_lower_hex() {
+        let secret = "0123456789abcdef".repeat(4);
+        let token = read_launch_secret(&mut format!("{secret}\nrest").as_bytes()).unwrap();
+        assert!(token.matches(&secret));
+        for bad in [
+            secret.clone(),
+            format!("{}\n", secret.to_uppercase()),
+            format!("{}\n", &secret[..63]),
+            format!("{secret}0\n"),
+            format!(" {secret}\n"),
+            "\n".to_string(),
+            String::new(),
+            "a".repeat(5000),
+        ] {
+            let error = read_launch_secret(&mut bad.as_bytes()).err().unwrap();
+            assert_eq!(error, LAUNCH_SECRET_INVALID);
+        }
+        assert_eq!(
+            read_launch_secret_or_cancel(
+                || -> Result<AdminSessionToken, String> {
+                    std::thread::sleep(Duration::from_secs(5));
+                    Err("unreachable".into())
+                },
+                Duration::from_millis(50),
+                &|| false,
+            )
+            .err()
+            .unwrap(),
+            LAUNCH_SECRET_TIMEOUT
+        );
+    }
 
     #[test]
     fn stop_timeout_is_labelled_as_stop_failure_not_startup_failure() {
