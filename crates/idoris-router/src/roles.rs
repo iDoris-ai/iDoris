@@ -6,8 +6,8 @@
 //!   伴生卡、别的卡都不动。
 //! - **`PUT /admin/api/v1/roles/{role}`**（[`switch`]）：校验模型 id 与已安装 → 进程内切换锁（占用时 409
 //!   `role_switch_in_progress`，不排队）→ 先用 Supervisor 加载新模型（失败沿用预热的 503/504 映射）→ 切换共享绑定 → 写回卡
-//!   （`setup` 的校验后原子写，同一把组件目录锁）；写失败把绑定改回原值，500 `role_persist_failed`。整段 190 秒总期限，
-//!   到点 504，绑定不变。不在这条路径上卸载旧模型：旧模型上的在途请求已经解析出旧 id，旧模型之后由既有的 TTL/驱逐离开。
+//!   （`setup` 的校验后原子写，同一把组件目录锁）；写失败把绑定改回原值，500 `role_persist_failed`。190 秒期限只罩加载，
+//!   到点 504，绑定不变；切绑定与写盘不受期限取消。不在这条路径上卸载旧模型：旧模型上的在途请求已经解析出旧 id，旧模型之后由既有的 TTL/驱逐离开。
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -263,17 +263,7 @@ pub(crate) async fn switch(
     let Some(card) = card else {
         return crate::backend_error_body(&BackendError::supervisor_unavailable());
     };
-    let started = Instant::now();
-    match tokio::time::timeout(
-        SWITCH_DEADLINE,
-        switch_inner(state, card, role, &model, headers),
-    )
-    .await
-    {
-        Ok(response) => response,
-        // 到点：内层 future 被丢弃，已切换的绑定由 `Revert` 改回；Supervisor 的加载任务与请求无关，照常跑完。
-        Err(_) => warmup::timeout_body(started.elapsed()),
-    }
+    switch_inner(state, card, role, &model, headers).await
 }
 
 async fn switch_inner(
@@ -293,19 +283,27 @@ async fn switch_inner(
         return warmup::backend_failure_body(&BackendError::supervisor_unavailable());
     };
     let load_started = Instant::now();
-    let already_loaded = bound.is_ready(model).await.unwrap_or(false);
-    if let Err(failure) = dispatch::ensure_loaded(
-        bound,
-        provider_id,
-        model,
-        card.load_policy
-            .unwrap_or_else(dispatch::default_load_policy),
-        headroom_breach_confirmed(headers),
-    )
-    .await
-    {
-        return warmup::backend_failure_body(&failure.into_backend());
-    }
+    // 190 秒期限只罩加载这一段：到点 504，绑定还没动。切绑定与写盘在期限之外，不会被取消到一半
+    // （否则内存改回旧值、卡上却已写成新值）；写盘只等组件目录锁，正常是毫秒级。
+    let load = async {
+        let already_loaded = bound.is_ready(model).await.unwrap_or(false);
+        dispatch::ensure_loaded(
+            bound,
+            provider_id,
+            model,
+            card.load_policy
+                .unwrap_or_else(dispatch::default_load_policy),
+            headroom_breach_confirmed(headers),
+        )
+        .await
+        .map(|()| already_loaded)
+    };
+    let already_loaded = match tokio::time::timeout(SWITCH_DEADLINE, load).await {
+        Ok(Ok(already_loaded)) => already_loaded,
+        Ok(Err(failure)) => return warmup::backend_failure_body(&failure.into_backend()),
+        // Supervisor 的加载任务与请求无关，照常跑完。
+        Err(_) => return warmup::timeout_body(load_started.elapsed()),
+    };
     let load_ms = u64::try_from(load_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let previous = bindings.bound(role);

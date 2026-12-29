@@ -420,6 +420,20 @@ pub async fn configure_managed_omlx_if_absent(
             log: None,
         };
     }
+    // 托管 setup 在非空目录上带 `force`，会替换下面这些固定文件名。目录里已经有其中任何一个（没有托管卡，
+    // 所以它是用户自己的卡，或者导入来的旧卡）就整个不写，留给用户自己决定，不覆盖。
+    if let Some(existing) = replaceable_files(engine)
+        .into_iter()
+        .find(|name| components_dir.join(name).exists())
+    {
+        return FirstOmlxConfig {
+            ran: false,
+            daily_unbound_reason: Some(UNMANAGED_CARDS_PRESENT.to_string()),
+            log: Some(format!(
+                "组件目录里已有非托管的 {existing}，首次配置不写托管卡、不覆盖它；按现有组件目录继续启动"
+            )),
+        };
+    }
     let choice = daily_binding(engine, catalog_path, ram_bytes);
     let bindings = match &choice {
         DailyChoice::Bind(model_id) => vec![("daily".to_string(), model_id.clone())],
@@ -462,6 +476,17 @@ pub async fn configure_managed_omlx_if_absent(
             )),
         },
     }
+}
+
+/// 目录里已有托管 setup 会替换的同名文件，首次配置没有写（`/health.daily_unbound_reason`）。
+pub const UNMANAGED_CARDS_PRESENT: &str = "unmanaged_cards_present";
+
+/// 托管 setup 带 `force` 时会替换或删除的文件名：卡、固定文件、伴生卡。
+fn replaceable_files(engine: &OmlxSetup) -> Vec<&str> {
+    let mut names = vec![engine.card_file()];
+    names.extend(engine.static_files().iter().map(|(name, _)| *name));
+    names.extend(engine.companion_files().iter().copied());
+    names
 }
 
 enum DailyChoice {

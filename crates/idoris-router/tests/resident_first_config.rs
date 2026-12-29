@@ -253,3 +253,49 @@ async fn without_an_omlx_executable_nothing_is_written_and_startup_goes_on() {
     assert!(outcome.daily_unbound_reason.is_some());
     assert!(!rig.components().exists(), "没有写任何东西");
 }
+
+/// 目录里有用户自己的（非托管）`omlx.yaml` 或改过的 `subscription.yaml` 时，首次配置一个字节都不写，
+/// 也不跑 setup；原因报在 `daily_unbound_reason` 里。导入来的旧组件目录就是这种情况（#673 评审 B1）。
+#[tokio::test(flavor = "multi_thread")]
+async fn unmanaged_cards_already_in_the_dir_are_never_overwritten() {
+    let user_omlx = "# USER-EDIT\nid: omlx\nendpoint: http://127.0.0.1:9777\n";
+    let user_sub = "# USER-EDIT subscription\n";
+    for files in [
+        vec![("omlx.yaml", user_omlx), ("subscription.yaml", user_sub)],
+        vec![("subscription.yaml", user_sub)],
+        vec![("omlx.yaml", user_omlx)],
+    ] {
+        let rig = Rig::new();
+        rig.install(MODEL_8B);
+        std::fs::create_dir_all(rig.components()).unwrap();
+        for (name, body) in &files {
+            std::fs::write(rig.components().join(name), body).unwrap();
+        }
+        let outcome = configure_managed_omlx_if_absent(
+            &rig.setup(),
+            &rig.components(),
+            Some(&catalog()),
+            Some(RAM_BYTES),
+        )
+        .await;
+        assert!(!outcome.ran, "{files:?}");
+        assert_eq!(
+            outcome.daily_unbound_reason.as_deref(),
+            Some("unmanaged_cards_present"),
+            "{files:?}"
+        );
+        assert_eq!(runs(&rig.marker()), 0, "{files:?}");
+        for (name, body) in &files {
+            assert_eq!(
+                std::fs::read_to_string(rig.components().join(name)).unwrap(),
+                *body,
+                "{name} 被改了"
+            );
+        }
+        let names: Vec<_> = std::fs::read_dir(rig.components())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), files.len(), "多写了文件：{names:?}");
+    }
+}
