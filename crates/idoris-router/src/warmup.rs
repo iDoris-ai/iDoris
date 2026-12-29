@@ -215,17 +215,7 @@ fn not_local_response(selected: &Selected) -> Response {
 /// 加后端自己的 `reason_code`，例如 `supervisor_busy`），只有「模型不存在」按规范改成 404 `model_not_found`。
 fn backend_failure(selected: &Selected, err: BackendError) -> Response {
     if let BackendError::ModelNotFound { model_id } = &err {
-        return with_headers(
-            error_envelope(
-                StatusCode::NOT_FOUND,
-                "model_not_found",
-                format!(
-                    "model \"{}\" is not known to the engine behind this card",
-                    printable(model_id)
-                ),
-            ),
-            selected,
-        );
+        return with_headers(model_not_found_body(model_id), selected);
     }
     let outcome = ChatOutcome {
         decision: selected.decision.clone(),
@@ -236,19 +226,40 @@ fn backend_failure(selected: &Selected, err: BackendError) -> Response {
     backend_error_response(&err, &outcome)
 }
 
+/// [`backend_failure`] 的正文，不带候选的响应头：`PUT /admin/api/v1/roles/{role}` 加载失败时沿用同一套映射（D1 PR-B）。
+pub(crate) fn backend_failure_body(err: &BackendError) -> Response {
+    if let BackendError::ModelNotFound { model_id } = err {
+        return model_not_found_body(model_id);
+    }
+    crate::backend_error_body(err)
+}
+
+fn model_not_found_body(model_id: &str) -> Response {
+    error_envelope(
+        StatusCode::NOT_FOUND,
+        "model_not_found",
+        format!(
+            "model \"{}\" is not known to the engine behind this card",
+            printable(model_id)
+        ),
+    )
+}
+
 /// 等了 `waited` 模型还没就绪：504，类型与原因码都是 `warmup_timeout`。通常是调用方的 `timeout_ms` 到点；resident 卡的最小请求
 /// 自己的期限（[`crate::proxy::WARMUP_HEADER_TIMEOUT`]）先到点时 `waited` 是那一段实际等待。引擎那一侧可能仍在加载，不等于失败。
 fn timeout_response(selected: &Selected, waited: Duration) -> Response {
-    with_headers(
-        error_envelope(
-            StatusCode::GATEWAY_TIMEOUT,
-            "warmup_timeout",
-            format!(
-                "the model was not ready within {} ms; the engine may still be loading it, so this is not a failure: retry the warmup later",
-                waited.as_millis()
-            ),
+    with_headers(timeout_body(waited), selected)
+}
+
+/// [`timeout_response`] 的正文，不带候选的响应头（`PUT /admin/api/v1/roles/{role}` 的总期限到点时沿用，D1 PR-B）。
+pub(crate) fn timeout_body(waited: Duration) -> Response {
+    error_envelope(
+        StatusCode::GATEWAY_TIMEOUT,
+        "warmup_timeout",
+        format!(
+            "the model was not ready within {} ms; the engine may still be loading it, so this is not a failure: retry the warmup later",
+            waited.as_millis()
         ),
-        selected,
     )
 }
 
@@ -1039,7 +1050,7 @@ async fn handle(
     .await;
     parsed.task.privacy = Some(inspection.effective);
 
-    let policy = dispatch::policy_cards(&state.cards, &state.routing_policy, &parsed);
+    let policy = dispatch::policy_cards(&state.role_bound_cards(), &state.routing_policy, &parsed);
     // 候选限于本机的卡：订阅中转卡、远程与局域网的卡、端点指向别处的卡都不参与，隐私头是 `any` 也一样（`any` 放开的是聊天的远程候选，
     // 预热不跟）。在选卡之前排除，而不是选完再拒绝：排在前面的远程卡不再把同一角色下的本机卡挡住；没有本机候选时得到的是选卡管线自己
     // 的 503（缺省的 `local_only` 是 `local_only_unavailable`，`any` 是 `no_eligible_candidate`），什么也不发。

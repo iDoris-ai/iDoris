@@ -42,7 +42,14 @@
  *   （`codesign --verify` / `-d`）超时了，多见于机器忙时。它不是终局：iDoris 约每 60 秒完整重查一次，
  *   校验跑完就转 `ready`。签名真的不对仍是 `engine_not_found`。1.4.x 的字段和行为不变。
  *
+ * - v1.6.0：加法新增（D1，iDoris 作为 Agent24 的常驻服务）—— Admin 新增写接口
+ *   `PUT /admin/api/v1/roles/{daily|deep}`，请求体 `{"model":"<id>"}`：先加载新模型，再切换数据面与 Admin
+ *   共用的角色绑定并写回托管 oMLX 卡。200 为 `{"role","model","previous","already_loaded","load_ms"}`；
+ *   新增 `reason_code`：`role_switch_in_progress`（409，已有切换在进行，不排队）、`role_persist_failed`
+ *   （500，写卡失败，绑定已改回原值）。`GET /admin/api/v1/roles` 每项多一个 `bound_model`（角色当前解析到的
+ *   模型 id，没有绑定是 `null`）。1.5.x 的字段和行为不变。
+ *
  * `pnpm check:contract-drift` 会把本常量、Rust 常量与 conformance 的 health
  * 期望机械比对；任何一侧单独修改都会失败（B1 task39 / FU-21 的常量漂移部分）。
  */
-export const CONTRACT_VERSION = "1.5.0";
+export const CONTRACT_VERSION = "1.6.0";

@@ -663,6 +663,8 @@ async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String
             Some(ResidentPaths::new(options)),
         ),
     };
+    // 首次配置没绑上 daily 时写进 `/health`。旧形式与「这次没跑」都是 None，字段不出现。
+    let mut daily_unbound_reason = None;
     if let Some(paths) = &resident {
         // 父进程（Agent24 内核）不在了就收尾：和 SIGTERM 同一个停止标志，启动期间的等待也看得到。
         spawn_parent_watch(stop.clone());
@@ -670,6 +672,20 @@ async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String
         idoris_upstream::engine::set_process_state_dir(paths.state_dir.clone());
         // 旧状态导入（设计文档「旧状态导入」）：在打开数据库、读组件目录之前同步完成；失败只记一行日志，当作空目录继续。
         import_legacy_state(&paths.data_dir);
+        // 首次自动配置。没有「已经对外服务之后再挂一张卡、再让引擎管理器拉起」的路径：管理器只按
+        // 下面加载到的卡构造。setup 只写文件、不连引擎，所以在加载组件之前同步做完，然后走正常启动。
+        // 失败只记一行日志，按现有目录继续。
+        let outcome = idoris_router::setup_omlx::configure_managed_omlx_if_absent(
+            &idoris_router::setup_omlx::OmlxSetup::from_env(),
+            &paths.components_dir,
+            config::bundled_path("config/catalog.yaml").ok().as_deref(),
+            host_facts::current_ram_bytes().ok(),
+        )
+        .await;
+        if let Some(line) = outcome.log {
+            say_error(&line);
+        }
+        daily_unbound_reason = outcome.daily_unbound_reason;
     }
     // 接口规范 §2.7.3：`started_at_ms` 是 iDoris 开始 `run()` 时的 Unix 毫秒（墙钟），发现文件与 `/health` 用同一个值。
     let started_at_ms = readiness::unix_millis_now();
@@ -1027,7 +1043,11 @@ async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String
         .map(|c| format!("{}({:?})", c.provider.id, c.form))
         .collect::<Vec<_>>()
         .join(", ");
+    // D1 PR-B：日常/深度模型的绑定在门控克隆 `state` 之前建立，数据面与 Admin 共用这一份。
+    let role_bindings =
+        idoris_router::roles::RoleBindings::new(&cards, Some(components_dir.clone()));
     let state = AppState {
+        role_bindings,
         deploy_mode,
         cards,
         routing_policy,
@@ -1067,6 +1087,7 @@ async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String
         .filter(|tenant| tenant.policy.handles_child_data())
         .count();
     let mut state = state;
+    state.daily_unbound_reason = daily_unbound_reason;
     // 常驻服务形式（personal）：不读云上游、云端档的环境变量，两者都没有。
     if resident.is_none() {
         state.cloud = idoris_router::cloud::CloudUpstream::from_env_for_form(

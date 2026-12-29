@@ -97,6 +97,8 @@ pub mod preflight;
 pub mod readiness;
 /// IDORIS-CORE S2（接口规范 §2.10，修订 1.6）：向 agent24d 登记与心跳（UDS 客户端）、发现文件自愈、孤儿计时。
 pub mod register;
+/// D1 PR-B：日常/深度模型的共享绑定与 `PUT /admin/api/v1/roles/{role}`。
+pub mod roles;
 /// 发版前集成审计（规范勘误十二）：优雅停止的原因只锁存一次、同时成立时按 5 > 4 > 3 > 启动失败 > 信号取一个，
 /// 退出码、`bye`、对自有引擎的处置都从这一个结果推出；`stop_on_exit:"never"` 在排空期间保留所有权句柄。
 pub mod stop;
@@ -265,6 +267,10 @@ pub struct HealthResponse {
     pub started_at_ms: u64,
     pub registered: bool,
     pub upstreams: Vec<readiness::UpstreamStatus>,
+    /// 常驻服务首次自动配置没有绑上 `daily` 时的原因码（例如 `model_not_installed`、
+    /// `recommendation_unavailable`，或推荐自己的 `reason`）。没跑首次配置、或者已经绑上时不出现。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_unbound_reason: Option<String>,
 }
 
 /// Shared server state. `instance_id` is generated once per process and
@@ -368,6 +374,22 @@ pub struct AppState {
     /// 端口换了主人的）路由到它的请求不碰引擎，直接 503 `local_only_unavailable`，原因码是 `reason`（没有稳定原因码的失败
     /// 沿用已有的 `supervisor_unavailable`），见 [`managed_unavailable_response`]。
     pub health_state: readiness::HealthState,
+    /// 见 [`HealthResponse::daily_unbound_reason`]。默认 `None`，`/health` 不输出这个字段。
+    pub daily_unbound_reason: Option<String>,
+    /// D1 PR-B：托管 oMLX 主卡的 `daily`/`deep` 绑定，数据面与 Admin 共用一份（内部是 `Arc`，`AppState` 的克隆共享它）。
+    /// 每个请求选卡前经 [`AppState::role_bound_cards`] 把它叠到卡上；`PUT /admin/api/v1/roles/{role}` 改它。缺省没有托管卡，
+    /// 卡原样使用。
+    pub role_bindings: roles::RoleBindings,
+}
+
+impl AppState {
+    /// 选卡用的卡集：托管 oMLX 主卡的 `daily`/`deep` 换成此刻的共享绑定（[`roles::RoleBindings`]），其余原样。
+    /// 绑定与卡里一致时不复制。
+    pub(crate) fn role_bound_cards(
+        &self,
+    ) -> std::borrow::Cow<'_, [idoris_contracts::ComponentCard]> {
+        self.role_bindings.apply(&self.cards)
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -417,6 +439,8 @@ impl std::fmt::Debug for AppState {
                 &self.cloud_tier.as_ref().map(|_| "configured"),
             )
             .field("health_state", &self.health_state)
+            .field("daily_unbound_reason", &self.daily_unbound_reason)
+            .field("role_bindings", &self.role_bindings)
             .finish()
     }
 }
@@ -463,7 +487,9 @@ impl Default for AppState {
             cloud_ingress: None,
             cloud_tier: None,
             health_state: readiness::HealthState::default(),
+            daily_unbound_reason: None,
             http_client,
+            role_bindings: roles::RoleBindings::default(),
         }
     }
 }
@@ -924,7 +950,7 @@ async fn embeddings(
         return event_log_unavailable_response();
     }
 
-    let policy = dispatch::policy_cards(&state.cards, &state.routing_policy, &parsed);
+    let policy = dispatch::policy_cards(&state.role_bound_cards(), &state.routing_policy, &parsed);
     let route = policy.route;
     let cards = policy
         .cards
@@ -1181,7 +1207,7 @@ async fn rerank(
         return event_log_unavailable_response();
     }
 
-    let policy = dispatch::policy_cards(&state.cards, &state.routing_policy, &parsed);
+    let policy = dispatch::policy_cards(&state.role_bound_cards(), &state.routing_policy, &parsed);
     let route = policy.route;
     let cards = policy
         .cards
@@ -1449,7 +1475,7 @@ async fn messages(
         return event_log_unavailable_response();
     }
 
-    let policy = dispatch::policy_cards(&state.cards, &state.routing_policy, &parsed);
+    let policy = dispatch::policy_cards(&state.role_bound_cards(), &state.routing_policy, &parsed);
     let route = policy.route;
     let cards = policy
         .cards
@@ -2044,6 +2070,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         started_at_ms: view.started_at_ms,
         registered: view.registered,
         upstreams: view.upstreams,
+        daily_unbound_reason: state.daily_unbound_reason.clone(),
     })
 }
 
@@ -2210,27 +2237,30 @@ fn locality_str(locality: idoris_contracts::provider::Locality) -> &'static str 
 /// `reason_code()` for diagnostics and — critically — still setting
 /// `X-iDoris-Served-Locality`, since a candidate genuinely was selected.
 fn backend_error_response(err: &BackendError, outcome: &dispatch::ChatOutcome) -> Response {
+    let mut response = backend_error_body(err);
+    apply_decision_headers(&mut response, outcome);
+    response
+}
+
+/// [`backend_error_response`] without the decision headers (`PUT /admin/api/v1/roles/{role}` has no selected candidate).
+fn backend_error_body(err: &BackendError) -> Response {
     // Same status as every other lifecycle admission refusal, but a distinct
     // type so the caller knows to ask the user instead of giving up.
     if matches!(err, BackendError::HeadroomConfirmationRequired { .. }) {
-        let mut response = error_envelope_with_reason(
+        return error_envelope_with_reason(
             StatusCode::SERVICE_UNAVAILABLE,
             "headroom_confirmation_required",
             err.reason_code(),
             "This request needs the reserved memory headroom. Ask the user to confirm, \
              then retry it with the header `X-iDoris-Headroom-Breach: confirmed`.",
         );
-        apply_decision_headers(&mut response, outcome);
-        return response;
     }
-    let mut response = error_envelope_with_reason(
+    error_envelope_with_reason(
         StatusCode::SERVICE_UNAVAILABLE,
         "local_only_unavailable",
         err.reason_code(),
         err.to_string(),
-    );
-    apply_decision_headers(&mut response, outcome);
-    response
+    )
 }
 
 /// A budget-ledger failure gating a selected candidate.
@@ -2996,7 +3026,8 @@ async fn chat_completions(
         completed: completed_event_context.as_ref(),
     });
 
-    let policy_cards = dispatch::policy_cards(&state.cards, &state.routing_policy, &parsed);
+    let policy_cards =
+        dispatch::policy_cards(&state.role_bound_cards(), &state.routing_policy, &parsed);
     if policy_cards.cards.is_empty() {
         let reason = if policy_cards.route.fail_closed {
             "local_only_unavailable"
@@ -4806,9 +4837,9 @@ mod tests {
             assert_eq!(json["status"], "ok", "{phase}");
             assert_eq!(json["service"], "idoris");
             assert_eq!(json["contract_version"], idoris_contracts::CONTRACT_VERSION);
-            // 故意写死字面量（同 TS 的 health-identity 测试）：当前版本号是 1.5.0；
+            // 故意写死字面量（同 TS 的 health-identity 测试）：当前版本号是 1.6.0；
             // 谁改了常量，这里会失败。
-            assert_eq!(json["contract_version"], "1.5.0");
+            assert_eq!(json["contract_version"], "1.6.0");
             assert!(json["version"].is_string());
             assert!(json["instance_id"].is_string());
             assert_eq!(json["components"], 0);

@@ -105,8 +105,9 @@ idoris serve --port <n> --data-dir <绝对路径> --launch-secret-stdin
 ### 首次自动配置（PR-B）
 
 - 触发条件：组件目录里没有托管卡（导入之后再判断）。
-- 先开始对外服务，再在后台用进程内的 `setup omlx --managed` 逻辑生成托管卡，写到 `<data_dir>/components`。`daily` 绑定 `recommend_chat` 的结果，前提是这个模型已安装；没安装就不绑，在状态里报出来。`deep` 留空。
-- 生成完卡片后拉起引擎。iDoris 不下载模型。
+- 在打开组件目录、读卡之前同步完成：用进程内的 `setup omlx --managed` 逻辑生成托管卡，写到 `<data_dir>/components`。只写文件、不连引擎（要找到并校验 `omlx-cli`，正常不到 1 秒，签名首次校验约 6 秒，远低于 60 秒就绪时限）。失败（例如没装 oMLX）只记一行日志、不写文件，按现有目录继续启动。
+- `daily` 绑定 `recommend_chat` 的结果，前提是这个模型已安装；没安装就不绑。`deep` 留空。没绑上时 `/health` 多一个字段 `daily_unbound_reason`：`model_not_installed`、`recommendation_unavailable`、推荐自己的原因，或首次配置失败时 setup 的错误码；绑上了或没跑首次配置时不出现。
+- 写好卡后走正常启动，由引擎管理器拉起引擎。iDoris 不下载模型。
 
 ### 发布
 

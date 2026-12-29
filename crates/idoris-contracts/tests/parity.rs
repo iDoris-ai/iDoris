@@ -254,9 +254,20 @@ fn admin_v0_roles_corpus() {
     let valid = json!([{
         "role": "daily",
         "aliases": ["idoris/daily"],
-        "catalog_role": true
+        "catalog_role": true,
+        "bound_model": "Qwen3-8B"
     }]);
     assert_parity::<AdminRolesResponse>("admin-v0-roles.schema.json", &valid);
+    // wire 1.6.0：`bound_model` 必须出现，可以是 null，不能是空串。
+    let mut unbound = valid.clone();
+    unbound[0]["bound_model"] = json!(null);
+    assert_parity::<AdminRolesResponse>("admin-v0-roles.schema.json", &unbound);
+    let mut missing = valid.clone();
+    missing[0].as_object_mut().unwrap().remove("bound_model");
+    assert_parity::<AdminRolesResponse>("admin-v0-roles.schema.json", &missing);
+    let mut blank = valid.clone();
+    blank[0]["bound_model"] = json!("");
+    assert_parity::<AdminRolesResponse>("admin-v0-roles.schema.json", &blank);
     assert_parity::<AdminRolesResponse>("admin-v0-roles.schema.json", &json!([]));
     let mut empty_aliases = valid.clone();
     empty_aliases[0]["aliases"] = json!([]);
