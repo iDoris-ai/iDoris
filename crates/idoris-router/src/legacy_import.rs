@@ -55,14 +55,18 @@ pub fn import_legacy_once(legacy_root: &Path, data_dir: &Path) -> io::Result<Imp
     }
 
     fs::create_dir_all(data_dir)?;
-    let db_tmp = data_dir.join(DB_TMP);
-    let components_tmp = data_dir.join(COMPONENTS_TMP);
+    // 临时名带进程号：同一个空 data_dir 上并发起两个进程时，各写各的临时文件，互不丢弃对方的半成品。
+    let pid = std::process::id();
+    let db_tmp = data_dir.join(format!("{DB_TMP}.{pid}"));
+    let components_tmp = data_dir.join(format!("{COMPONENTS_TMP}.{pid}"));
     let device_dir = data_dir.join(CLOUD_TIER_DIR);
-    let device_tmp = device_dir.join(DEVICE_TMP);
+    let device_tmp = device_dir.join(format!("{DEVICE_TMP}.{pid}"));
     let device_final = device_dir.join(DEVICE_FILE);
     let mut rollback = Rollback::arm([db_tmp.clone(), components_tmp.clone(), device_tmp.clone()]);
 
-    let components_src = locate_components(legacy_root)?;
+    // `installation.json` 坏了、指向的目录不在了：只是不导组件卡，库照样导入。否则这次失败后
+    // 启动会建出空库，以后每次都走 Skipped，旧库再也导不进来。
+    let components_src = locate_components(legacy_root).ok().flatten();
     let db = stage_db(&legacy_root.join("data").join(DB_FILE), &db_tmp)?;
     let components = stage_components(components_src.as_deref(), &components_tmp)?;
     let cloud_device = stage_device(
@@ -75,13 +79,18 @@ pub fn import_legacy_once(legacy_root: &Path, data_dir: &Path) -> io::Result<Imp
     )?;
 
     if db {
-        publish(&mut rollback, &db_tmp, &db_final)?;
+        match publish_file(&mut rollback, &db_tmp, &db_final) {
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return Ok(ImportOutcome::Skipped("另一个进程已经导入"));
+            }
+            other => other?,
+        }
     }
     if components {
         publish(&mut rollback, &components_tmp, &components_final)?;
     }
     if cloud_device {
-        publish(&mut rollback, &device_tmp, &device_final)?;
+        publish_file(&mut rollback, &device_tmp, &device_final)?;
     }
     rollback.commit();
     Ok(ImportOutcome::Imported {
@@ -119,6 +128,14 @@ fn stage_device(src: &Path, dir: &Path, tmp: &Path) -> io::Result<bool> {
     fs::copy(src, tmp)?;
     set_mode(tmp, 0o600)?;
     Ok(true)
+}
+
+/// 文件不覆盖已有的目标：`hard_link` 在目标存在时返回 `AlreadyExists`，然后删掉临时名。
+fn publish_file(rollback: &mut Rollback, from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    rollback.track(to);
+    discard(from);
+    Ok(())
 }
 
 fn publish(rollback: &mut Rollback, from: &Path, to: &Path) -> io::Result<()> {
@@ -458,6 +475,59 @@ mod tests {
         assert_eq!(kept_value(&data_dir.join(DB_FILE)), "only-db");
         assert!(!data_dir.join(COMPONENTS_DIR).exists());
         assert!(!data_dir.join(CLOUD_TIER_DIR).exists());
+    }
+
+    /// 评审 B1：installation.json 指向旧根里一个已经不在的目录，库仍要导进来（否则以后永远 Skipped）。
+    #[test]
+    fn dangling_components_dir_still_imports_the_db() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy");
+        let data_dir = root.path().join("data");
+        write_source_db(&legacy.join("data").join(DB_FILE), "kept", false);
+        write_installation(&legacy, Some(&legacy.join("instances").join("gone")));
+
+        let outcome = import_legacy_once(&legacy, &data_dir).unwrap();
+        assert_eq!(
+            outcome,
+            ImportOutcome::Imported {
+                db: true,
+                components: false,
+                cloud_device: false,
+            }
+        );
+        assert_eq!(kept_value(&data_dir.join(DB_FILE)), "kept");
+    }
+
+    /// 评审 B1：installation.json 不是合法 JSON，同样只是不导组件卡。
+    #[test]
+    fn unreadable_installation_still_imports_the_db() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy");
+        let data_dir = root.path().join("data");
+        write_source_db(&legacy.join("data").join(DB_FILE), "kept", false);
+        fs::write(legacy.join("installation.json"), b"{not json").unwrap();
+
+        let outcome = import_legacy_once(&legacy, &data_dir).unwrap();
+        assert!(matches!(outcome, ImportOutcome::Imported { db: true, .. }));
+    }
+
+    /// 评审 B2：发布时目标库已被另一个进程放好，不覆盖它，也不留下自己的临时文件。
+    #[test]
+    fn an_existing_target_db_is_not_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let tmp = data_dir.join("tmp-db");
+        let target = data_dir.join(DB_FILE);
+        fs::write(&tmp, b"mine").unwrap();
+        fs::write(&target, b"theirs").unwrap();
+        let mut rollback = Rollback::arm([tmp.clone(), tmp.clone(), tmp.clone()]);
+
+        let err = publish_file(&mut rollback, &tmp, &target).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        drop(rollback);
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert!(!tmp.exists());
     }
 
     #[test]

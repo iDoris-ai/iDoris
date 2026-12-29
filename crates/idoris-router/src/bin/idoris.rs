@@ -565,6 +565,7 @@ fn import_legacy_state(data_dir: &std::path::Path) {
 const PARENT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 父进程是否已经不在了：变成 1（被 launchd/init 收养），或者和启动时记下的不一样。
+/// 常驻服务形式只由 Agent24 内核拉起，所以起来时父进程就是 1（直接挂在 launchd 下）也按「不在了」处理，立刻收尾。
 fn parent_gone(initial: u32, current: u32) -> bool {
     current == 1 || current != initial
 }
@@ -1386,7 +1387,7 @@ async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String
                     state.capabilities = capabilities_inputs.take().map(|(catalog, facts)| {
                         Arc::new(
                             LiveCapabilitiesProvider::new(catalog, facts, runtimes.clone())
-                                .with_allocated_budget_bytes(allocated_budget_bytes),
+                                .with_allocated_budget_bytes(recommendation_budget_bytes),
                         ) as Arc<dyn CapabilitiesProvider>
                     });
                     let (health, plans, client, kill_switch) = prober_inputs;
