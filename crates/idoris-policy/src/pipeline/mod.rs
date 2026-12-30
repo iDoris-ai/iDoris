@@ -16,7 +16,9 @@ mod types;
 
 use std::collections::BTreeSet;
 
-pub use types::{Decision, Degradation, PolicyCtx, ReasonCode, Rejection, RequestProfile, Stage};
+pub use types::{
+    Decision, Degradation, ExternalRoute, PolicyCtx, ReasonCode, Rejection, RequestProfile, Stage,
+};
 
 use idoris_contracts::common::{Capability, PrivacyClass};
 #[cfg(test)]
@@ -79,6 +81,7 @@ fn budget_stage<'a>(
     candidates: Vec<&'a Card>,
     affinity_key: Option<&str>,
     ready_candidate_ids: &BTreeSet<String>,
+    prefer_external: bool,
 ) -> Result<BudgetStageOutcome<'a>, Rejection> {
     let mut reasons = Vec::new();
     let snapshot = ctx
@@ -91,8 +94,13 @@ fn budget_stage<'a>(
     };
 
     #[allow(clippy::expect_used)] // candidates 非空由调用方保证（admission 阶段已排除空集）
-    let natural_pick =
-        pick(&candidates, affinity_key, ready_candidate_ids).expect("candidates is non-empty");
+    let natural_pick = pick(
+        &candidates,
+        affinity_key,
+        ready_candidate_ids,
+        prefer_external,
+    )
+    .expect("candidates is non-empty");
     let natural_cost = natural_pick.estimated_cost_minor.unwrap_or(0);
     let free: Vec<&Card> = candidates
         .iter()
@@ -166,17 +174,33 @@ fn affinity_score(session: &str, candidate_id: &str) -> u64 {
         })
 }
 
-/// 按 (admission 优先级, 估算成本, 会话亲和, id 字典序) 排序取最小。
-/// Affinity only breaks an exact admission/cost tie, so it can never bypass
-/// privacy, capability, admission, or budget policy to keep a session sticky.
+fn external_preference_rank(card: &Card, prefer_external: bool) -> u8 {
+    if prefer_external && is_local_capable(card) {
+        1
+    } else {
+        0
+    }
+}
+
+/// 按 (外部优先, admission 优先级, 估算成本, 会话亲和, id 字典序) 排序取最小。
+/// `prefer_external` 为真时外部在前（外部 = 非 [`is_local_capable`]，局域网也算）；
+/// 为假时第一项对所有候选相同，排序与以前一致。
+///
+/// Affinity only breaks an exact external/admission/cost tie, so it can never
+/// bypass privacy, capability, admission, or budget policy to keep a session
+/// sticky.
 fn pick<'a>(
     candidates: &[&'a Card],
     affinity_key: Option<&str>,
     ready_candidate_ids: &BTreeSet<String>,
+    prefer_external: bool,
 ) -> Option<&'a Card> {
     candidates.iter().copied().min_by(|a, b| {
-        admission_rank(a.admission_status)
-            .cmp(&admission_rank(b.admission_status))
+        external_preference_rank(a, prefer_external)
+            .cmp(&external_preference_rank(b, prefer_external))
+            .then_with(|| {
+                admission_rank(a.admission_status).cmp(&admission_rank(b.admission_status))
+            })
             .then_with(|| {
                 a.estimated_cost_minor
                     .unwrap_or(0)
@@ -256,7 +280,7 @@ pub fn decide_with_affinity_and_ready_selected<'a>(
     if floor == PrivacyClass::Any && privacy == PrivacyClass::LocalOnly {
         reasons.push(ReasonCode::PrivacyTightenedByContent);
     }
-    let privacy_ok: Vec<&Card> = if privacy == PrivacyClass::LocalOnly {
+    let mut privacy_ok: Vec<&Card> = if privacy == PrivacyClass::LocalOnly {
         let trusted_local: Vec<&Card> = cards.iter().filter(|c| is_local_capable(c)).collect();
         if trusted_local.is_empty() {
             return Err(Rejection::LocalOnlyUnavailable);
@@ -265,6 +289,24 @@ pub fn decide_with_affinity_and_ready_selected<'a>(
         trusted_local
     } else {
         cards.iter().collect()
+    };
+
+    // 需要外部模型，且有效隐私仍是 Any：剔除不在允许目的地里的外部候选。
+    // 本机候选一律留下。LocalOnly（含内容收紧）不看 `external`，绝不放宽。
+    // 剔除后一个不剩，和角色/能力匹配失败用同一个阶段码，不另加 Stage。
+    let prefer_external = match ctx.external {
+        Some(route) if privacy == PrivacyClass::Any => {
+            privacy_ok.retain(|card| {
+                is_local_capable(card) || route.allowed_destinations.contains(card.id())
+            });
+            if privacy_ok.is_empty() {
+                return Err(Rejection::NoEligibleCandidate {
+                    stage: Stage::RoleCapability,
+                });
+            }
+            true
+        }
+        _ => false,
     };
 
     // ---- ② 角色 / 能力匹配 -------------------------------------------------
@@ -371,6 +413,7 @@ pub fn decide_with_affinity_and_ready_selected<'a>(
         admission_eligible,
         affinity_key,
         ready_candidate_ids,
+        prefer_external,
     )?;
     reasons.extend(budget_reasons);
 
@@ -394,8 +437,13 @@ pub fn decide_with_affinity_and_ready_selected<'a>(
     // ---- ⑥ 选择（Score → Pick，确定性排序） ---------------------------------
     #[allow(clippy::expect_used)]
     // after_budget 非空：budget_stage 只会原样返回非空输入或返回非空的 free 子集
-    let chosen = pick(&after_budget, affinity_key, ready_candidate_ids)
-        .expect("after_budget is non-empty, pick always returns Some");
+    let chosen = pick(
+        &after_budget,
+        affinity_key,
+        ready_candidate_ids,
+        prefer_external,
+    )
+    .expect("after_budget is non-empty, pick always returns Some");
 
     Ok((
         Decision {
@@ -406,6 +454,9 @@ pub fn decide_with_affinity_and_ready_selected<'a>(
         chosen,
     ))
 }
+
+#[cfg(test)]
+mod external_tests;
 
 #[cfg(test)]
 mod tests;
