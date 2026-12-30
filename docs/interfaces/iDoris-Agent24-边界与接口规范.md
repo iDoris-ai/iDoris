@@ -1018,7 +1018,7 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的契约，iDoris v0.8.0
 | 响应头 `x-idoris-privacy-outcome`、`x-idoris-privacy-reason`、`X-iDoris-Redacted`、`x-idoris-request-id` | 只出现在写过策略后的 `any` 请求上；`reason` 只在需要外部模型却改了本机时出现 |
 | 错误码 `restore_failed` | 非流式 502；流式发一个错误事件后结束，不发 `[DONE]` |
 
-管理接口的鉴权同其余 Admin 路由；租户头的规则见设计 §8 第 5 条。L1 语义识别（PR-2）上线之前，写过策略的请求凡需外发都改由本机处理，原因是 `semantic_check_unavailable`。
+管理接口的鉴权同其余 Admin 路由；租户头的规则见设计 §8 第 5 条。L1 语义识别（PR-2）上线之前，写过策略的请求凡需外发都改由本机处理；目的地与规则检测都通过的，原因是 `semantic_check_unavailable`。
 
 ## 3. 拟议 v0.3.1 local_only 数据面切片（待联合验收）
 
