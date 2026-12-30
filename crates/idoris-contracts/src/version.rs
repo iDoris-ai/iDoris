@@ -59,4 +59,10 @@
 /// `role_persist_failed` (500, the card could not be written; the binding is restored). Every item
 /// of `GET /admin/api/v1/roles` gains `bound_model` (the model id the role resolves to, or `null`).
 /// Every 1.5.x field and behavior is unchanged.
-pub const CONTRACT_VERSION: &str = "1.6.0";
+///
+/// `1.7.0`: additive only (interface spec revision 1.11, §2.15 data protection). New Admin routes
+/// `GET`/`PUT /admin/api/v1/privacy/policy` and `GET /admin/api/v1/privacy/audit`; request header
+/// `X-iDoris-Destinations`; response headers `x-idoris-privacy-outcome`, `x-idoris-privacy-reason`,
+/// `X-iDoris-Redacted` and `x-idoris-request-id`; error code `restore_failed`. Until a policy is
+/// written for the first time none of them has any effect. Every 1.6.x field and behavior is unchanged.
+pub const CONTRACT_VERSION: &str = "1.7.0";

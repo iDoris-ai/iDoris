@@ -49,7 +49,13 @@
  *   （500，写卡失败，绑定已改回原值）。`GET /admin/api/v1/roles` 每项多一个 `bound_model`（角色当前解析到的
  *   模型 id，没有绑定是 `null`）。1.5.x 的字段和行为不变。
  *
+ * - v1.7.0：加法新增（接口规范修订 1.11，§2.15 数据保护）—— Admin 新增
+ *   `GET`/`PUT /admin/api/v1/privacy/policy`、`GET /admin/api/v1/privacy/audit`；请求头
+ *   `X-iDoris-Destinations`；响应头 `x-idoris-privacy-outcome`、`x-idoris-privacy-reason`、
+ *   `X-iDoris-Redacted`、`x-idoris-request-id`；错误码 `restore_failed`。第一次写策略之前都不生效。
+ *   1.6.x 的字段和行为不变。
+ *
  * `pnpm check:contract-drift` 会把本常量、Rust 常量与 conformance 的 health
  * 期望机械比对；任何一侧单独修改都会失败（B1 task39 / FU-21 的常量漂移部分）。
  */
-export const CONTRACT_VERSION = "1.6.0";
+export const CONTRACT_VERSION = "1.7.0";
