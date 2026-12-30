@@ -1008,6 +1008,72 @@ async fn a_name_a_local_candidate_also_uses_is_not_a_named_external() {
     assert!(Rig::received(&rig.ext).await.is_empty());
 }
 
+#[tokio::test]
+async fn a_provider_id_wins_over_another_externals_model_name() {
+    let mut rig = Rig::new(EgressMode::Redact, &["ext", "third"]).await;
+    let third = echo_server(None).await;
+    let mut other = external("third", &third.uri());
+    other
+        .extensions
+        .as_mut()
+        .unwrap()
+        .insert("idoris_role_models".to_string(), json!({"daily": "ext"}));
+    rig.state.cards.insert(0, other);
+    let mut body = chat("hi");
+    body["model"] = json!("ext");
+    let reply = rig
+        .send(CHAT, &[ANY, ("x-idoris-destinations", "ext,third")], &body)
+        .await;
+    reply.assert_privacy("external", None, "0");
+    assert_eq!(Rig::received(&rig.ext).await.len(), 1);
+    assert!(Rig::received(&third).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_upstream_that_never_connected_is_not_recorded_as_external() {
+    for (path, stream) in [
+        (CHAT, false),
+        (CHAT, true),
+        ("/v1/messages", false),
+        ("/v1/messages", true),
+    ] {
+        let mut rig = Rig::new(EgressMode::Redact, &["ext"]).await;
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        rig.state.cards[1].endpoint = format!("http://{}", reserved.local_addr().unwrap());
+        drop(reserved);
+        let mut body = chat("hi");
+        body["stream"] = json!(stream);
+        let reply = rig.send(path, &OUT, &body).await;
+        assert!(reply.status >= 500, "{path} {stream}");
+        reply.assert_privacy("local", None, "0");
+        let audits = rig.audits().await;
+        assert_eq!(audits.len(), 1, "{path} {stream}");
+        assert_eq!(audits[0].destination, None, "{path} {stream}");
+    }
+}
+
+#[test]
+fn sse_without_its_content_type_is_still_restored_across_events() {
+    let raw = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[PERS\"}}]}\n\n\
+               data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ON_1]\"}}]}\n\ndata: [DONE]\n\n";
+    let out = restore::restore_json(&table(), Wire::OpenAi, raw).unwrap();
+    assert!(out.contains(r#"甲\"乙"#) && !out.contains("PERS"), "{out}");
+}
+
+#[test]
+fn an_escaped_arguments_key_is_still_json_text() {
+    let mut seen = Vec::new();
+    super::json_text::rewrite::<std::convert::Infallible>(
+        r#"{"argum\u0065nts":"{}","b":"x"}"#,
+        |token| {
+            seen.push(token.under_arguments);
+            Ok(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, [false, true, false, false]);
+}
+
 // ---- 订阅中转 ----
 
 #[tokio::test]

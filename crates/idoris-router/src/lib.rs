@@ -1170,10 +1170,8 @@ async fn embeddings_admitted(
         Ok(outcome) => outcome,
         Err(()) => return event_log_unavailable_response(),
     };
-    if outcome.execution == proxy::ExecutionDisposition::Replay
-        && let Some(egress) = egress
-    {
-        egress.sending(&selected.card);
+    if let Some(egress) = egress {
+        egress.settled(&selected.card, outcome.execution);
     }
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = (status, outcome.body).into_response();
@@ -1481,10 +1479,8 @@ async fn rerank_admitted(
         Ok(outcome) => outcome,
         Err(()) => return event_log_unavailable_response(),
     };
-    if outcome.execution == proxy::ExecutionDisposition::Replay
-        && let Some(egress) = egress
-    {
-        egress.sending(&selected.card);
+    if let Some(egress) = egress {
+        egress.settled(&selected.card, outcome.execution);
     }
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = (status, outcome.body).into_response();
@@ -1815,10 +1811,8 @@ async fn messages_admitted(
         Ok(outcome) => outcome,
         Err(()) => return event_log_unavailable_response(),
     };
-    if outcome.execution == proxy::ExecutionDisposition::Replay
-        && let Some(egress) = egress
-    {
-        egress.sending(&selected.card);
+    if let Some(egress) = egress {
+        egress.settled(&selected.card, outcome.execution);
     }
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = (status, outcome.body).into_response();
@@ -1891,8 +1885,11 @@ async fn messages_stream(
             status,
             body,
             content_type,
-            ..
+            execution,
         } => {
+            if let Some(egress) = egress {
+                egress.settled(&selected.card, execution);
+            }
             if let Some(events) = events
                 && let Err(()) = events.completed_failure(selected).await
             {
@@ -3883,6 +3880,9 @@ async fn chat_via_proxy_stream(
             content_type,
             execution,
         } => {
+            if let Some(egress) = events.egress {
+                egress.settled(&selected.card, execution);
+            }
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             if dispatched.load(Ordering::Acquire)
                 && execution != proxy::ExecutionDisposition::Replay
@@ -4372,10 +4372,8 @@ async fn chat_via_proxy_buffered(
             };
         }
     };
-    if outcome.execution == proxy::ExecutionDisposition::Replay
-        && let Some(egress) = events.egress
-    {
-        egress.sending(&selected.card);
+    if let Some(egress) = events.egress {
+        egress.settled(&selected.card, outcome.execution);
     }
     if is_paid && let Err(error) = proxy_budget.finish(&outcome) {
         return proxy_budget_error_response(error, selected);

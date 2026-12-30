@@ -40,6 +40,7 @@ use serde_json::Value;
 
 use crate::inspect::{Inspection, OFF_WORKER_BYTES, inspect_body_on_request_path};
 use crate::profile::ParsedProfile;
+use crate::proxy::ExecutionDisposition;
 use crate::{AppState, HEADER_REQUEST_ID, audit_body, budget, dispatch};
 use document::Document;
 pub(crate) use restore::Wire;
@@ -380,6 +381,10 @@ fn named_externals(state: &AppState, body: &Value) -> Option<BTreeSet<String>> {
         }
         externals.insert(card.provider.id.clone());
     }
+    // 写的就是某个 provider id 时只认它，不带上恰好绑了同名模型的别家。
+    if externals.contains(model) {
+        externals.retain(|id| id == model);
+    }
     (!externals.is_empty()).then_some(externals)
 }
 
@@ -492,6 +497,17 @@ impl Egress {
             *destination = Some(card.provider.id.clone());
         }
         before
+    }
+
+    /// 代理那次发送的结局：确定没发出去就不算外发；命中缓存算在当初发往的目的地上。
+    pub(crate) fn settled(&self, card: &ComponentCard, execution: ExecutionDisposition) {
+        match execution {
+            ExecutionDisposition::NotExecuted => self.not_sent(None),
+            ExecutionDisposition::Replay => {
+                self.sending(card);
+            }
+            _ => {}
+        }
     }
 
     /// 刚才那次没有离开本机。

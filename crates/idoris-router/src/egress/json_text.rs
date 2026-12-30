@@ -86,7 +86,8 @@ fn lex(raw: &str) -> Vec<(Range<usize>, Kind, bool)> {
                     .is_some_and(|&byte| byte == b':');
                 if is_key {
                     tokens.push((start..at, Kind::Key, false));
-                    under_arguments = &raw[start..at] == "\"arguments\"";
+                    under_arguments = serde_json::from_str::<String>(&raw[start..at])
+                        .is_ok_and(|key| key == "arguments");
                 } else {
                     tokens.push((start..at, Kind::Text, under_arguments));
                     under_arguments = false;

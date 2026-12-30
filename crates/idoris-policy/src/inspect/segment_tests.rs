@@ -662,6 +662,11 @@ fn json_escapes_are_boundaries_not_word_characters() {
         (r#"{"a":"\u005bPERSON_1\u005D"}"#, false),
         (r#"{"a":"[PERSON_\u0031]"}"#, false),
         (r#"{"a":"\u0050ERSON_1"}"#, false),
+        (r#"{"a":"\u005bPERSON_9\u005d"}"#, false),
+        (r#"{"a":"[EMAIL_\u0032]"}"#, false),
+        // A name never spans two keys or values.
+        (r#"{"person":1,"org":"1 st","address":["1"]}"#, true),
+        (r#"{"a":"he said \"person\" 1"}"#, false),
         (r#"{"a":"cyb\u006Frg 1"}"#, true),
         (r#"{"a":"who.org\u000a1. foo"}"#, true),
         (r#"{"a":"\ud83c\udf0a [NOTE] \u738b"}"#, true),

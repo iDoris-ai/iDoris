@@ -16,6 +16,9 @@ pub(super) const RESTORE_FAILED: &str = "restore_failed";
 pub(super) const RESTORE_FAILED_MESSAGE: &str =
     "the reply altered or invented a placeholder, so the original values could not be restored";
 
+/// 单个 SSE 事件的上限；一直不结束的事件不能无限占内存。
+const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
 /// 回复用的协议：决定工具参数是 JSON 文本还是对象，以及流式事件的形状。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wire {
@@ -40,8 +43,21 @@ pub(super) async fn buffered(
     .await?
 }
 
-fn restore_json(table: &Arc<RestoreTable>, wire: Wire, raw: &str) -> Result<String, RestoreError> {
+pub(super) fn restore_json(
+    table: &Arc<RestoreTable>,
+    wire: Wire,
+    raw: &str,
+) -> Result<String, RestoreError> {
     if serde_json::from_str::<Value>(raw).is_err() {
+        // 上游发的是 SSE、却没写对 Content-Type：占位符可能跨事件，照样逐事件回填。
+        if ["data:", "event:", ":"]
+            .iter()
+            .any(|field| raw.trim_start_matches('\u{feff}').starts_with(field))
+        {
+            let mut out = Vec::new();
+            SseRestorer::new(table.clone(), wire).push(raw.as_bytes(), true, &mut out)?;
+            return String::from_utf8(out).map_err(|_| RestoreError::MangledPlaceholder);
+        }
         return table.restore(raw, RestoreFormat::Text);
     }
     let rewritten = json_text::rewrite(raw, |token| {
@@ -157,6 +173,9 @@ impl SseRestorer {
             let event: Vec<u8> = self.buffer.drain(..end).collect();
             (self.line, self.searched) = (0, 0);
             self.event(&event, out)?;
+        }
+        if self.buffer.len() > MAX_EVENT_BYTES {
+            return Err(RestoreError::MangledPlaceholder);
         }
         if ended {
             self.flush(|_| true, out)?;

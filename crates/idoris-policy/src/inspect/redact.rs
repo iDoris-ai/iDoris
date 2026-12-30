@@ -153,6 +153,7 @@ impl RestoreTable {
             after_word: false,
             escape: 0,
             code: 0,
+            decoded: None,
             held: String::new(),
             released: 0,
             hold_from: None,
@@ -516,6 +517,9 @@ pub struct StreamRestorer {
     escape: u8,
     /// Value of the `\uXXXX` digits seen so far.
     code: u32,
+    /// Bracket token as the JSON string will read once decoded: catches a
+    /// placeholder spelled with escapes, which `token` cannot see.
+    decoded: Option<Token>,
     /// Output accepted but not yet released.
     held: String,
     /// Bytes already released, i.e. the output position of `held`.
@@ -561,6 +565,7 @@ impl StreamRestorer {
                             RestoreFormat::JsonString => json_escape(&entry.value),
                         };
                         self.reset_match();
+                        self.decoded = None;
                         self.after_word = false;
                         self.escape = 0;
                         self.release(self.held.len(), &mut out);
@@ -632,7 +637,10 @@ impl StreamRestorer {
             let folded = match self.format {
                 RestoreFormat::Text => fold_width(c),
                 RestoreFormat::JsonString => match self.unescape(c) {
-                    Some(c) => fold_width(c),
+                    Some(c) => {
+                        self.check_decoded(c, literal)?;
+                        fold_width(c)
+                    }
                     None => continue,
                 },
             };
@@ -666,6 +674,8 @@ impl StreamRestorer {
     fn unescape(&mut self, c: char) -> Option<char> {
         let (escape, seen) = match (self.escape, c) {
             (0, '\\') => (5, None),
+            // A quote ends one key or value; names never span two of them.
+            (0, '"') => (0, Some('\n')),
             (0, _) => (0, Some(c)),
             (5, 'u') => {
                 self.code = 0;
@@ -681,6 +691,44 @@ impl StreamRestorer {
         };
         self.escape = escape;
         seen
+    }
+
+    /// Judge a bracket token by its decoded characters, like `scan` does by the raw ones.
+    fn check_decoded(&mut self, c: char, literal: bool) -> Result<(), RestoreError> {
+        let token = self.decoded.take();
+        if literal {
+            return Ok(());
+        }
+        match (c, token) {
+            ('[', _) => self.decoded = Some(Token::new()),
+            (']', Some(token)) => {
+                let known = !token.overflow
+                    && self
+                        .table
+                        .literals
+                        .contains(&format!("{}]", token.spelling));
+                if token.placeholder() && !known {
+                    return Err(if token.uppercase {
+                        RestoreError::UnknownPlaceholder
+                    } else {
+                        RestoreError::MangledPlaceholder
+                    });
+                }
+            }
+            (c, Some(mut token))
+                if fold_width(c).is_ascii_alphanumeric() || fold_width(c) == '_' =>
+            {
+                token.advance(c);
+                if token.spelling.len() + c.len_utf8() < self.table.limit {
+                    token.spelling.push(c);
+                } else {
+                    token.overflow = true;
+                }
+                self.decoded = Some(token);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Reject a completed name, else hold from the longest suffix that is still
