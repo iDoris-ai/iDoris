@@ -1,6 +1,6 @@
 # iDoris × Agent24 分工边界与接口数据规范
 
-> **文档修订 1.10（草稿，D1 PR-A 与 PR-B，2026-12-29）**：新增 §2.14「常驻服务启动（D1）」，只增不改：iDoris 作为 Agent24 通用「常驻服务」加载时的契约（依据设计文档 `docs/agent/plans/d1-resident-service.md`，与 Agent24 主会话定稿）。PR-A 含启动参数与 `data_dir`、启动密钥、单端口、就绪与退出（含父进程检查）、内存预算、旧状态导入与发布锁片段；PR-B 增补 §2.14 第 8、9 条：`PUT /admin/api/v1/roles/{role}` 改日常/深度模型、`GET /admin/api/v1/roles` 返回每个角色当前绑定、首次自动配置。wire 契约升到 1.6.0：`CONTRACT_VERSION` 随 PR-B 升为 `1.6.0`（Rust、TS 与 conformance 三处一致），新增 `reason_code` 取值 `role_switch_in_progress`（409）与 `role_persist_failed`（500）。本修订仍是草稿，待 PR-A 与 PR-B 合并、把 `/health` 与 `/admin` 的实际返回形状发给 Agent24 确认后冻结。不改变任何已冻结条款。
+> **文档修订 1.10（wire 1.6.0，2026-12-30；iDoris v0.8.0）**：新增 §2.14「常驻服务启动（D1）」，只增不改：iDoris 作为 Agent24 通用「常驻服务」加载时的契约（依据设计文档 `docs/agent/plans/d1-resident-service.md`，与 Agent24 主会话定稿）。PR-A 含启动参数与 `data_dir`、启动密钥、单端口、就绪与退出（含父进程检查）、内存预算、旧状态导入与发布锁片段；PR-B 增补 §2.14 第 8、9 条：`PUT /admin/api/v1/roles/{role}` 改日常/深度模型、`GET /admin/api/v1/roles` 返回每个角色当前绑定、首次自动配置。wire 契约升到 1.6.0：`CONTRACT_VERSION` 随 PR-B 升为 `1.6.0`（Rust、TS 与 conformance 三处一致），新增 `reason_code` 取值 `role_switch_in_progress`（409）与 `role_persist_failed`（500）。随 iDoris v0.8.0 生效。不改变任何已冻结条款。
 
 > **文档修订 1.9（wire 1.5.0，2026-12-28；owner 同日拍板，iDoris v0.7.3）**：只增不改。（1）`upstreams[].reason`（`/health` 与 Admin）新增取值 `engine_verify_timeout`，与 `state:"absent"` 配对：引擎的可执行文件在，但签名校验（`codesign --verify` 或 `codesign -d`，任一步）在时限内没跑完，多见于机器负载高时（oMLX.app 约 4 万个文件，平时约 5 秒，时限 60 秒）。签名校验结果缓存的清单遍历超时（§2.7.6 第 3 步）同样报这个原因码。这是「还没有结论」，不是「找不到引擎」，也不是签名错误：iDoris 约每 60 秒完整重查一次（所有权、端口、文件与签名检查一项不少），校验跑完并通过就转 `ready`，期间状态与原因保持不变、不计失败。签名真的不对（校验非零退出、团队不符等）与文件不存在仍是 `engine_not_found`，处理不变。iDoris 侧的事实只有这些；它不是终态原因，Agent24 界面不应把它当成「请安装引擎」。（2）**取代勘误六（8）与 §2.7.6 里「门控到点放弃的引擎冻结、要重启 iDoris」的口径**：门控到点放弃的托管引擎（`failed` + `startup_timeout`）同样约每 60 秒在后台完整重试一次：每次重试先确认半拉起的引擎已经停掉，起不来就回到 `failed` + `startup_timeout`（不发布 `starting`、不计 `failure_count`、不进熔断窗口），起来了就补建 Supervisor、首次采样成功才发布 `ready`。重试期间 Admin 的 `start` 仍是 409 `restart_required`（`restart_required:true`），恢复后解除。端口上的监听者在一个启动超时里答不上来、或端口情况反复变化直到超时（`unavailable` + `startup_timeout`）同样后台重试；后台重试里遇到 `port_in_use` 也继续重试，遇到配置性的失败（`budget_zero`、`base_unavailable`、`fence_pending`、模型目录取不到、`auth_required`、`auth_failed`）照常发布并停止重试。每次后台重试在 iDoris 日志里写一行。熔断（`failed` + `crash_loop`）降级放行之后仍冻结（日志写「已停止自动重试」）；没被冻结的熔断（曾经就绪、之后才熔断，或门控放行之前）仍每 60 秒半开重试一次（日志写「仍会每 60 秒再试一次」）；两种日志都写明可能的原因与恢复办法。不改 wire 字段。（3）§2.7.6 发现一步新增签名校验结果缓存（不改 wire）；新增 §2.11.6「建议给用户的提示」（文档，不进 wire）。`CONTRACT_VERSION` 升为 `1.5.0`，Rust、TS 与 conformance 三处一致；调用方仍按取值是否出现判断，对不认识的 `reason` 应容忍。
 
@@ -57,6 +57,7 @@
 
 | 标识 | 含义与基线 |
 |---|---|
+| 文档修订 `1.10`（2026-12-30） | 对应 wire `1.6.0`（iDoris v0.8.0）：新增 §2.14 常驻服务启动、`PUT /admin/api/v1/roles/{role}` 与 `GET roles` 的 `bound_model`（头部修订 1.10） |
 | 文档修订 `1.9`（2026-12-28） | 文字修订，对应 wire `1.5.0`（iDoris v0.7.3）：`upstreams[].reason` 新增 `engine_verify_timeout`；门控到点放弃的引擎改为后台低频重试（头部修订 1.9） |
 | 文档修订 `1.7`（2026-11-22） | 文字修订；不是服务 wire version。只改状态说法并记录 chat 放行口径（头部修订 1.7），不改契约内容 |
 | 文档修订 `1.5` | 文字修订；不是服务 wire version。wire 契约版本见 §2.8；§2.9 的 wire 1.2.0 随 iDoris v0.5.0 生效（下载部分除外，尚未实现） |
@@ -951,9 +952,9 @@ Agent24 经 agent24d 的 `/api/v1/idoris/*` 访问 Admin（R12-Q3）。Settings 
 6. **开流后上游中途失败**：读块出错、块间超时，或上游结束时还没有发出 `data: [DONE]`，iDoris 先补发一个空行，再补发一帧 `data: {"error":{"type":"upstream_stream_aborted","message":"..."}}`，然后结束流（先补空行，是为了上游断在半个事件中间时，这一帧仍能单独解析），不发 `[DONE]`。`message` 是固定的简短原因，不回显上游内容。调用方应把「没有收到 `[DONE]`」或「收到 error 帧」都当作失败处理。
 7. **审计**：流结束时写 `completed` 事件，只有见到 `[DONE]` 才记成功。已知限制：流式调用的用量记录不含 token 数（tokens_in/out 为空，费用记 0）；付费候选不支持流式，所以不会少计费，但用量统计会缺这部分。
 
-### 2.14 常驻服务启动（D1，修订 1.10 草稿）
+### 2.14 常驻服务启动（D1，修订 1.10，wire 1.6.0）
 
-iDoris 作为 Agent24 通用「常驻服务」加载时的契约（v0.8.0，PR-A 与 PR-B）。本节是草稿：待 PR-A 与 PR-B 合并、把 `/health` 与 `/admin` 的实际返回形状发给 Agent24 确认后冻结。旧的 launcher 托管方式（§2.7）行为一个字节都不变，D2 再删。
+iDoris 作为 Agent24 通用「常驻服务」加载时的契约，iDoris v0.8.0 起生效。旧的 launcher 托管方式（§2.7）行为一个字节都不变，D2 再删。
 
 1. **启动**：Agent24 以 `idoris serve --port <n> --data-dir <绝对路径> --launch-secret-stdin` 启动。三个参数必须同时出现，顺序不限，只接受 `--port <n>` 这种空格分隔的写法，不接受 `--port=<n>`。新参数与旧参数（`--launcher-stdin`、`--admin-token-stdin`）不得混用，混用报用法错误。旧的三种形式（`serve`、`serve --admin-token-stdin`、`serve --launcher-stdin`）行为不变。新路径不读任何 `IDORIS_*` 环境变量，所有配置固定如下：
 
@@ -974,13 +975,13 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的契约（v0.8.0，PR-A
 
 3. **单端口**：新路径只监听一个端口：`build_admin_app_with_engines` 的路由（本来就挂在 `/admin/` 与 `/admin/api/v1`）并到数据面上。新路径不写发现文件，不做登记 socket。云形态不变。
 
-4. **就绪与退出**：`ready_http_path` 用 `/health`；端口一绑定就返回 200。引擎还没起来时，数据面返回 503 `idoris_starting`；Agent24 看到 `phase != "ready"` 即显示「准备中」。iDoris 每 2 秒检查一次 `getppid()`：父进程变了（变成 1，或与启动时记下的不一样），走正常收尾退出，与收到 SIGTERM 时一样。收尾总期限仍是 16 秒，锁里写 `stop_grace_ms: 17000`。
+4. **就绪与退出**：`ready_http_path` 用 `/health`；端口一绑定就返回 200。引擎还没起来时，数据面返回 503 `idoris_starting`；Agent24 看到 `phase != "ready"` 即显示「准备中」。iDoris 每 2 秒检查一次 `getppid()`：父进程变了（变成 1，或与启动时记下的不一样），走正常收尾退出，与收到 SIGTERM 时一样。收尾总期限仍是 16 秒，锁里写 `stop_grace_ms: 20000`。
 
 5. **内存预算**：启动时计算 `probed_gpu_available_bytes(current_ram_bytes())`，作为 `allocated_budget_bytes: Some(bytes)` 传给加载账本与 oMLX 的 `--memory-guard-gb`。推荐接口继续传 `None`，保持今天不扣 1 GB 余量的推荐行为。
 
 6. **旧状态导入（PR-A）**：新路径启动时，`<data_dir>` 里既没有 `idoris.sqlite3` 也没有 `components/`，并且旧根目录 `$HOME/Library/Application Support/Agent24/idoris` 存在，则导入旧状态。导入的内容：`data/idoris.sqlite3` 用 `VACUUM INTO` 拷成 `<data_dir>/idoris.sqlite3`（源库以只读方式打开，WAL 一并包含进来）；`installation.json` 里 `components_dir` 指向的那一代组件卡目录整目录拷到 `<data_dir>/components/`，其他代不拷；`data/cloud-tier/device.json`（如果有）拷到 `<data_dir>/cloud-tier/device.json`，权限 0600，目录 0700。不拷所有 `*.lock`、`run/`、`state/`（引擎所有权记录、加载围栏、omlx-base），以及 Agent24 自己的 consents、transactions、operations.json。旧目录不删。导入在打开数据库之前同步完成，只是本地拷贝；导入失败不影响启动：写一行日志，当作空目录继续启动。拷贝先写到同级临时目录，完成后 rename 到位，所以导入到一半中断也不会留下半成品，下次启动会重试。
 
-7. **发布**：发布说明附上锁片段，Agent24 照抄：`run: {form:"resident", args:["serve","--port","{port}","--data-dir","{data_dir}","--launch-secret-stdin"], ready_http_path:"/health", secret:"stdin"}`、`start:"background"`、`stop_grace_ms:17000`。`provides` 保留 `model-gateway`，`files` 不变。
+7. **发布**：发布说明附上锁片段，Agent24 照抄：`contract: {name:"idoris", major:1, min_minor:6, tested:"1.6.0"}`、`run: {form:"resident", args:["serve","--port","{port}","--data-dir","{data_dir}","--launch-secret-stdin"], ready_http_path:"/health", secret:"stdin"}`、`start:"background"`、`stop_grace_ms:20000`。`provides` 保留 `model-gateway`，`files` 不变。
 
 8. **改日常/深度模型（PR-B）**：`PUT /admin/api/v1/roles/{role}`，`role` 只能是 `daily` 或 `deep`，鉴权同其余 Admin 路由（启动密钥，见上第 2 条）。请求体：`{"model":"<oMLX 模型 id>"}`。执行顺序：先校验模型 id 并确认已安装；再用 Supervisor 加载新模型；加载成功后才切换内存里的绑定（`Arc<RwLock<..>>`，数据面与 Admin 共用一份），然后写回 `<data_dir>/components/omlx.yaml`；返回 200：`{"role","model","previous","already_loaded","load_ms"}`。失败一律不改绑定，相当于仍在原模型上：
 
