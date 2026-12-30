@@ -684,3 +684,29 @@ fn json_escapes_are_boundaries_not_word_characters() {
         }
     }
 }
+
+#[test]
+fn escaped_phone_redacts_the_whole_spelling_and_restores_verbatim() {
+    let spelling = r"138\u0031\u0032345678";
+    let html = "138&#49;&#x32;345678";
+    let input = format!("🚗😀甲 {spelling} 乙 {html}");
+    let r = run(&[text(&input)], &[]).unwrap();
+    assert_eq!(r.texts, ["🚗😀甲 [CN_MOBILE_1] 乙 [CN_MOBILE_2]"]);
+    assert!(!r.texts[0].contains("13812345678"), "{}", r.texts[0]);
+    assert!(!r.texts[0].contains(spelling), "{}", r.texts[0]);
+    assert_eq!(view(&r).restore("[CN_MOBILE_1]").unwrap(), spelling);
+    assert_eq!(view(&r).restore("[CN_MOBILE_2]").unwrap(), html);
+    assert_eq!(view(&r).restore(&r.texts[0]).unwrap(), input);
+}
+
+#[test]
+fn lowercase_plate_redacts_and_restores_verbatim() {
+    let input = "门口 🚗京a12345 停着";
+    let r = run(&[text(input)], &[]).unwrap();
+    assert_eq!(r.texts, ["门口 🚗[CN_LICENSE_PLATE_1] 停着"]);
+    assert_eq!(
+        view(&r).restore("[CN_LICENSE_PLATE_1]").unwrap(),
+        "京a12345"
+    );
+    assert_eq!(view(&r).restore(&r.texts[0]).unwrap(), input);
+}

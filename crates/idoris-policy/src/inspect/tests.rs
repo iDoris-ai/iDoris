@@ -434,9 +434,9 @@ fn license_plates_regular_and_new_energy() {
         "京A1234",
         "京A1234567",
         "北京12345",
-        "京a12345",
+        // 小写见 lowercase_license_plates_match_the_uppercase_structure。
+        // 「京a12345」「粤B12345x」原先在这里，只因为当时拒收小写；对应的大写本来就会命中。
         "京I12345",
-        "粤B12345x",
         "京112345",
     ] {
         assert_none(input, FindingKind::CnLicensePlate);
@@ -464,6 +464,238 @@ fn email_addresses_with_real_domains() {
     ] {
         assert_none(input, FindingKind::EmailAddress);
     }
+}
+
+/// 小写、混合大小写和全大写共用同一套结构：简称 + 发牌机关字母（非数字、
+/// 非 I/O）+ 可选间隔 + 5 或 6 位且至少一位数字。命中区间是原文。
+#[test]
+fn lowercase_license_plates_match_the_uppercase_structure() {
+    for plate in [
+        "京a12345",
+        "粤bd12345",
+        "粤bD12345",
+        "粤Bd12345",
+        "京A1234d",
+        "京a·12345",
+        "粤B 1234d",
+        "粤B12345x",
+    ] {
+        assert_single(
+            &format!("车牌{plate}停在门口"),
+            FindingKind::CnLicensePlate,
+            plate,
+            Sensitivity::S2,
+        );
+    }
+    let input = "🚗😀京a12345";
+    let response = inspect(input, &open_ctx());
+    assert_eq!(
+        response.findings,
+        [InspectFinding {
+            kind: FindingKind::CnLicensePlate,
+            span: Some(InspectSpan {
+                start: 4,
+                length: 7
+            }),
+        }]
+    );
+    assert_eq!(covered(input, &response.findings[0]), "京a12345");
+}
+
+/// 空格把简称和字母隔开，或简称后面不是发牌机关字母时，不因放开小写而误报。
+#[test]
+fn ordinary_words_around_a_province_are_not_plates() {
+    for input in [
+        "京 abc",
+        "沪上 a1",
+        "京 a12345",
+        "京i12345",
+        "京o12345",
+        "京I12345",
+        "京O12345",
+        "粤B12345xy",
+        "粤B12345XY",
+        "京A1234",
+        "京ABCDEF",
+    ] {
+        assert_none(input, FindingKind::CnLicensePlate);
+    }
+}
+
+fn assert_covers(input: &str, kind: FindingKind, expected: &str) -> InspectFinding {
+    let response = inspect(input, &open_ctx());
+    let hit = response
+        .findings
+        .iter()
+        .find(|finding| finding.kind == kind && covered(input, finding) == expected)
+        .unwrap_or_else(|| panic!("{input}: {response:?}"));
+    *hit
+}
+
+/// `\uXXXX`（含代理对、大小写十六进制）和 `&#NN;` / `&#xHH;` 只解一层。
+/// 命中区间盖住原文里的整段转义写法，类别与明文相同。
+#[test]
+fn unicode_and_html_numeric_escapes_reveal_the_decoded_text() {
+    let phone = r"138\u0031\u0032345678";
+    assert_single(phone, FindingKind::CnMobile, phone, Sensitivity::S2);
+    let html_phone = "138&#49;&#x32;345678";
+    assert_single(
+        html_phone,
+        FindingKind::CnMobile,
+        html_phone,
+        Sensitivity::S2,
+    );
+    let mixed = r"138\u0031&#50;345678";
+    assert_single(mixed, FindingKind::CnMobile, mixed, Sensitivity::S2);
+
+    let id = r"\u00311010519491231002X";
+    let id_hit = assert_covers(id, FindingKind::CnResidentId, id);
+    assert_eq!(
+        inspect(id, &open_ctx()).sensitivity,
+        Sensitivity::S3,
+        "{id_hit:?}"
+    );
+
+    let email = r"alice\u0040example.com";
+    assert_single(email, FindingKind::EmailAddress, email, Sensitivity::S2);
+    let html_email = "alice&#64;example.com";
+    assert_single(
+        html_email,
+        FindingKind::EmailAddress,
+        html_email,
+        Sensitivity::S2,
+    );
+    let html_email_hex = "alice&#x40;example.com";
+    assert_single(
+        html_email_hex,
+        FindingKind::EmailAddress,
+        html_email_hex,
+        Sensitivity::S2,
+    );
+
+    let key = format!(r"\u0073k-{}", "a".repeat(20));
+    assert_covers(&key, FindingKind::ApiKey, &key);
+
+    let card = "6222&#48;21234567894";
+    assert_covers(card, FindingKind::BankCard, card);
+
+    let plate = r"京\u006112345";
+    assert_single(plate, FindingKind::CnLicensePlate, plate, Sensitivity::S2);
+    let html_plate = "京&#97;12345";
+    assert_single(
+        html_plate,
+        FindingKind::CnLicensePlate,
+        html_plate,
+        Sensitivity::S2,
+    );
+
+    let prefixed = format!("🚗😀{phone}");
+    let response = inspect(&prefixed, &open_ctx());
+    let hit = response
+        .findings
+        .iter()
+        .find(|finding| finding.kind == FindingKind::CnMobile)
+        .unwrap_or_else(|| panic!("{response:?}"));
+    assert_eq!(
+        hit.span,
+        Some(InspectSpan {
+            start: 4,
+            length: phone.encode_utf16().count() as u64,
+        })
+    );
+    assert_eq!(covered(&prefixed, hit), phone);
+
+    let after_emoji = r"\uD83D\uDE00京a12345";
+    assert_covers(after_emoji, FindingKind::CnLicensePlate, "京a12345");
+    let after_emoji_lower = r"\ud83d\ude00京A12345";
+    assert_covers(after_emoji_lower, FindingKind::CnLicensePlate, "京A12345");
+}
+
+#[test]
+fn invalid_or_nested_escapes_do_not_invent_or_erase_hits() {
+    // 第二层才出现的手机号不能命中：只解一层。
+    assert_none(r"138\u005c\u007500312345678", FindingKind::CnMobile);
+    assert_none("138&#38;#49;2345678", FindingKind::CnMobile);
+    assert_none(r"京\u006g12345", FindingKind::CnLicensePlate);
+    assert_none("京&#97 12345", FindingKind::CnLicensePlate);
+    assert_none("京&#xGG;12345", FindingKind::CnLicensePlate);
+    assert_none("沪上&#97;1", FindingKind::CnLicensePlate);
+    // `\u0040` 解成 `@` 后顶级域仍只有一位，不是邮箱。
+    assert_none(r"a\u0040b.c", FindingKind::EmailAddress);
+    assert_none(
+        &format!(r"sk-\u0061{}", "b".repeat(10)),
+        FindingKind::ApiKey,
+    );
+    // 孤立高代理原样留下。它自己的数字不能并进后面的手机号，手机号区间也不含这段转义。
+    assert_single(
+        r"\uD800 13812345678",
+        FindingKind::CnMobile,
+        "13812345678",
+        Sensitivity::S2,
+    );
+    assert_single(
+        r"\u12GG13812345678",
+        FindingKind::CnMobile,
+        "13812345678",
+        Sensitivity::S2,
+    );
+    assert_single(
+        "&#x110000;13812345678",
+        FindingKind::CnMobile,
+        "13812345678",
+        Sensitivity::S2,
+    );
+}
+
+/// 只重扫含转义的行：位置仍是原文位置，去掉的行不会让前后两行粘成一个证件号。
+#[test]
+fn only_lines_with_escapes_are_rescanned() {
+    let phone = r"138\u0031\u0032345678";
+    let input = format!("🚗第一行\n第二行\n甲 {phone} 乙\n第四行\n");
+    assert_single(&input, FindingKind::CnMobile, phone, Sensitivity::S2);
+    // 相邻两行都有转义时，跨行证件号照样认得出。
+    let adjacent = "\\u00311010519491\n23100\\u0032X";
+    assert_covers(adjacent, FindingKind::CnResidentId, adjacent);
+    let apart = "\\u00311010519491\n无关的一行\n23100\\u0032X";
+    assert_none(apart, FindingKind::CnResidentId);
+}
+
+/// 车牌与转义解码都是单遍加常数前瞻。没有转义标记时不得再扫解码视图。
+#[test]
+fn plate_and_escape_scans_stay_linear_past_one_hundred_thousand_units() {
+    fn bound(
+        input: &str,
+        plate_factor: u64,
+        escape_factor: u64,
+        rescans: std::ops::RangeInclusive<u64>,
+    ) {
+        super::tokens::reset_plate_visits();
+        super::decode::reset_textual_escape_counters();
+        let _response = inspect(input, &open_ctx());
+        let n = input.encode_utf16().count() as u64;
+        let plate = super::tokens::plate_visits();
+        let escapes = super::decode::textual_escape_visits();
+        let extra = super::decode::textual_escape_rescans();
+        assert!(
+            rescans.contains(&extra),
+            "rescans={extra} plate={plate} escapes={escapes} n={n}"
+        );
+        assert!(
+            plate <= n.saturating_mul(plate_factor),
+            "plate={plate} n={n}"
+        );
+        assert!(
+            escapes <= n.saturating_mul(escape_factor),
+            "escapes={escapes} n={n}"
+        );
+    }
+
+    let dots = ".".repeat(120_000);
+    bound(&dots, 16, 16, 0..=0);
+    bound(&"\\".repeat(120_000), 16, 64, 0..=0);
+    bound(&"&".repeat(120_000), 16, 64, 0..=0);
+    bound(&"&#".repeat(60_000), 16, 64, 0..=0);
+    bound(&format!("{}\\u0031", "a".repeat(120_000)), 64, 64, 1..=16);
 }
 
 #[test]
