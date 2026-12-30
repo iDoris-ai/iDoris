@@ -41,6 +41,10 @@ pub(super) fn scan(units: &[u16], hits: &mut Vec<Hit>) {
     if let Some(view) = decode_percent(units) {
         report_mapped(&view, hits);
     }
+}
+
+/// `\uXXXX` 与 HTML 数字引用解一层后再扫。只对原文调用一次；解码视图自己会过一遍各种归一化视图。
+pub(super) fn scan_textual_escapes(units: &[u16], hits: &mut Vec<Hit>) {
     if let Some(view) = decode_textual_escapes(units) {
         #[cfg(test)]
         TEXTUAL_ESCAPE_RESCANS.with(|count| count.set(count.get().saturating_add(1)));
@@ -190,48 +194,69 @@ fn decode_percent(input: &[u16]) -> Option<MappedView> {
 /// 数字字符引用最多读这么多位。更长直接当非法，避免为找分号扫到输入末尾。
 const MAX_NUMERIC_DIGITS: usize = 8;
 
+/// 转义前后各留这么多个 unit（再放宽到整行）。跨行身份证最长约 70 个 unit，手机号看前后 64 个 unit 的提示词，都在这个范围内。
+const ESCAPE_CONTEXT: usize = 256;
+
 /// 解一层 `\uXXXX` 与 `&#NN;` / `&#xHH;`。没有任何标记时不分配解码视图。
 /// 有标记但没有合法转义时返回 `None`，调用方不得再扫解码文本。
-/// 视图里只留含转义的行：别的行没有变化，已经按原文扫过了，长文里夹一个转义不必整篇再扫一遍。
-/// 去掉的行用 NUL 顶替，免得前后两行被当成相邻。
+/// 视图里只留转义附近的行：别处没有变化，已经按原文扫过了，长文里夹一个转义不必整篇再扫一遍。
+/// 连续去掉的行用一个 NUL 顶替，免得前后两行被当成相邻。
 fn decode_textual_escapes(input: &[u16]) -> Option<MappedView> {
     if !contains_escape_marker(input) {
         return None;
     }
-    let mut view = MappedView {
+    let mut full = MappedView {
         units: Vec::with_capacity(input.len()),
         origin: Vec::with_capacity(input.len()),
     };
-    let mut found = false;
+    // 转义在解码视图里的位置，递增。
+    let mut escapes = Vec::new();
     let mut i = 0;
     while i < input.len() {
-        let (line, kept) = (i, view.units.len());
-        let mut escaped = false;
-        while i < input.len() {
-            if let Some((ch, consumed)) =
-                unicode_escape(input, i).or_else(|| html_numeric(input, i))
-            {
-                push_decoded(&mut view, ch, i, i + consumed);
-                escaped = true;
-                i += consumed;
-                continue;
-            }
-            view.units.push(input[i]);
-            view.origin.push((i, i + 1));
+        if let Some((ch, consumed)) = unicode_escape(input, i).or_else(|| html_numeric(input, i)) {
+            escapes.push(full.units.len());
+            push_decoded(&mut full, ch, i, i + consumed);
+            i += consumed;
+        } else {
+            full.units.push(input[i]);
+            full.origin.push((i, i + 1));
             i += 1;
-            if input[i - 1] == u16::from(b'\n') {
-                break;
-            }
         }
-        if !escaped {
-            view.units.truncate(kept);
-            view.origin.truncate(kept);
-            view.units.push(0);
-            view.origin.push((line, i));
-        }
-        found |= escaped;
     }
-    found.then_some(view)
+    if escapes.is_empty() {
+        return None;
+    }
+    let mut view = MappedView {
+        units: Vec::new(),
+        origin: Vec::new(),
+    };
+    let mut next = 0;
+    let mut start = 0;
+    let mut dropped = false;
+    for line in full.units.split_inclusive(|&unit| unit == u16::from(b'\n')) {
+        let end = start + line.len();
+        // 跳过离这一行太远的转义；行是递增的，跳过的不会再用到。
+        while escapes
+            .get(next)
+            .is_some_and(|&at| at + ESCAPE_CONTEXT < start)
+        {
+            next += 1;
+        }
+        if escapes
+            .get(next)
+            .is_some_and(|&at| at < end + ESCAPE_CONTEXT)
+        {
+            view.units.extend_from_slice(line);
+            view.origin.extend_from_slice(&full.origin[start..end]);
+            dropped = false;
+        } else if !dropped {
+            view.units.push(0);
+            view.origin.push(full.origin[start]);
+            dropped = true;
+        }
+        start = end;
+    }
+    Some(view)
 }
 
 fn contains_escape_marker(input: &[u16]) -> bool {

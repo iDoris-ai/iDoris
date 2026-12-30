@@ -647,17 +647,30 @@ fn invalid_or_nested_escapes_do_not_invent_or_erase_hits() {
     );
 }
 
-/// 只重扫含转义的行：位置仍是原文位置，去掉的行不会让前后两行粘成一个证件号。
+/// 只重扫转义附近的行：位置仍是原文位置，跨行证件号不论转义在哪一行都认得出。
 #[test]
-fn only_lines_with_escapes_are_rescanned() {
+fn only_lines_near_escapes_are_rescanned() {
     let phone = r"138\u0031\u0032345678";
-    let input = format!("🚗第一行\n第二行\n甲 {phone} 乙\n第四行\n");
+    let far = "无关的一行\n".repeat(200);
+    let input = format!("🚗{far}甲 {phone} 乙\n{far}");
     assert_single(&input, FindingKind::CnMobile, phone, Sensitivity::S2);
-    // 相邻两行都有转义时，跨行证件号照样认得出。
-    let adjacent = "\\u00311010519491\n23100\\u0032X";
-    assert_covers(adjacent, FindingKind::CnResidentId, adjacent);
-    let apart = "\\u00311010519491\n无关的一行\n23100\\u0032X";
-    assert_none(apart, FindingKind::CnResidentId);
+    for id in [
+        "\\u00311010519491\n23100\\u0032X",
+        "11010519491\n23100\\u0032X",
+        "\\u00311010519491\n231002X",
+        "1 \n 1 \n 0 \n 1 \n 0 \n 5 \n 1 \n 9 \n 4 \n 9 \n 1 \n 2 \n 3 \n 1 \n 0 \n 0 \n \\u0032X",
+    ] {
+        assert_covers(&format!("{far}{id}\n{far}"), FindingKind::CnResidentId, id);
+    }
+    // 中间去掉了很多行，两头不能被当成相邻。
+    let apart = format!("\\u00311010519491\n{far}23100\\u0032X");
+    assert_none(&apart, FindingKind::CnResidentId);
+}
+
+/// `\u3000` 是全角空格。跳过短转义数字的视图会把它变成 `\u0061`，不能据此认出原文没有的字母。
+#[test]
+fn escapes_are_decoded_only_as_written() {
+    assert_none(r"京\u30006112345", FindingKind::CnLicensePlate);
 }
 
 /// 车牌与转义解码都是单遍加常数前瞻。没有转义标记时不得再扫解码视图。
@@ -695,7 +708,7 @@ fn plate_and_escape_scans_stay_linear_past_one_hundred_thousand_units() {
     bound(&"\\".repeat(120_000), 16, 64, 0..=0);
     bound(&"&".repeat(120_000), 16, 64, 0..=0);
     bound(&"&#".repeat(60_000), 16, 64, 0..=0);
-    bound(&format!("{}\\u0031", "a".repeat(120_000)), 64, 64, 1..=16);
+    bound(&format!("{}\\u0031", "a".repeat(120_000)), 64, 64, 1..=1);
 }
 
 #[test]
