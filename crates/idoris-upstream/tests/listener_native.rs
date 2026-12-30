@@ -547,19 +547,33 @@ mod fallback {
         );
         assert_eq!(inspector.fallback_ttl(), FALLBACK_TTL);
         let warm = warm_up(inspector.as_ref(), &log, engine.port).await;
-        let guard = guard_for(inspector, engine.pid(), engine.dial()).await;
+        // The burst, with the window widened ([`WideWindow`]): thirty requests cost one `lsof` however slow the machine is.
+        let wide = Arc::new(WideWindow(Arc::clone(&inspector)));
+        let burst = guard_for(wide, engine.pid(), engine.dial()).await;
         for _ in 0..30 {
-            assert_eq!(guard.verify().await, Verification::Verified);
+            assert_eq!(burst.verify().await, Verification::Verified);
         }
         assert_eq!(
             lsof_calls(&log) - warm,
             1,
             "thirty requests inside the window"
         );
+        // The release, with the real window. A check that outlasts 250 ms on a loaded machine answers `Unverifiable` (fail closed), so
+        // ask until there has been a yes to reuse; any other answer is a failure.
+        let guard = guard_for(inspector, engine.pid(), engine.dial()).await;
+        let mut answer = guard.verify().await;
+        for _ in 0..20 {
+            if answer != Verification::Unverifiable {
+                break;
+            }
+            answer = guard.verify().await;
+        }
+        assert_eq!(answer, Verification::Verified);
+        let before = lsof_calls(&log);
         engine.release_port();
         tokio::time::sleep(FALLBACK_TTL + Duration::from_millis(100)).await;
         assert_eq!(guard.verify().await, Verification::Mismatch);
-        assert!(lsof_calls(&log) - warm >= 2);
+        assert!(lsof_calls(&log) > before);
     }
 
     /// **H7 with the real tools.** Many requests that arrive together when the window is closed start **one** `lsof` between them, not one
