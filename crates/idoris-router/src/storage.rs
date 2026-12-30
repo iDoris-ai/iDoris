@@ -8,6 +8,7 @@ use idoris_contracts::DeployMode;
 use idoris_tenancy::accounts::AccountStore;
 use idoris_tenancy::budget::{BudgetLedger, SeedDrift, SeedOutcome, SpendGate, TenantSeed};
 use idoris_tenancy::event_log::{EventLogError, EventLogStore, EventType, NewEvent};
+use idoris_tenancy::privacy::PrivacyStore;
 use idoris_tenancy::sqlite_conn::{ConnectionProfile, open_standard};
 use idoris_tenancy::store::{TenantRecord, TenantStore};
 use idoris_tenancy::virtual_key::store::VirtualKeyStore;
@@ -59,6 +60,10 @@ pub struct StorageBootstrap {
     /// Persistent verifier storage only; request authentication is wired separately.
     pub virtual_keys: Arc<Mutex<VirtualKeyStore>>,
     pub event_log: Arc<EventLogStore>,
+    /// Privacy policy and audit, opened on the same database file as
+    /// `event_log` for both connection profiles. Opening it is part of
+    /// startup: a failure fails the process, same as the other stores.
+    pub privacy_store: Arc<PrivacyStore>,
     /// Compute-service account storage (principals, memberships, payment
     /// accounts, credentials, allocations). Opened **only** when
     /// `IDORIS_FORM` declares the organization or cloud form; `None` for the
@@ -249,9 +254,15 @@ pub fn bootstrap(
     )
 }
 
-/// The four stores, opened either exactly as before S1 ([`ConnectionProfile::Legacy`])
+/// The persistent stores, opened either exactly as before S1 ([`ConnectionProfile::Legacy`])
 /// or with the compute-service connection settings ([`ConnectionProfile::Standard`]).
-type OpenedStores = (TenantStore, BudgetLedger, VirtualKeyStore, EventLogStore);
+type OpenedStores = (
+    TenantStore,
+    BudgetLedger,
+    VirtualKeyStore,
+    EventLogStore,
+    PrivacyStore,
+);
 
 fn open_stores(db_path: &Path, profile: ConnectionProfile) -> Result<OpenedStores, String> {
     match profile {
@@ -268,7 +279,10 @@ fn open_stores(db_path: &Path, profile: ConnectionProfile) -> Result<OpenedStore
             let event_log = EventLogStore::open(db_path).map_err(|err| {
                 format!("无法打开事件日志数据库 \"{}\"：{err}", db_path.display())
             })?;
-            Ok((records, budget, virtual_keys, event_log))
+            let privacy = PrivacyStore::open(db_path).map_err(|err| {
+                format!("无法打开隐私策略数据库 \"{}\"：{err}", db_path.display())
+            })?;
+            Ok((records, budget, virtual_keys, event_log, privacy))
         }
         ConnectionProfile::Standard => {
             let standard = || {
@@ -286,7 +300,10 @@ fn open_stores(db_path: &Path, profile: ConnectionProfile) -> Result<OpenedStore
             let event_log = EventLogStore::new(standard()?).map_err(|err| {
                 format!("无法打开事件日志数据库 \"{}\"：{err}", db_path.display())
             })?;
-            Ok((records, budget, virtual_keys, event_log))
+            let privacy = PrivacyStore::new(standard()?).map_err(|err| {
+                format!("无法打开隐私策略数据库 \"{}\"：{err}", db_path.display())
+            })?;
+            Ok((records, budget, virtual_keys, event_log, privacy))
         }
     }
 }
@@ -329,7 +346,7 @@ pub fn bootstrap_with_form(
     }
 
     let configs = load_configs(tenant_config_path, deploy_mode)?;
-    let (records, budget, virtual_keys, event_log) =
+    let (records, budget, virtual_keys, event_log, privacy) =
         open_stores(db_path, startup.connection_profile())?;
     if !startup.tenants_are_database_authoritative() {
         refuse_file_authority_over_a_database_authoritative_database(&budget, db_path)?;
@@ -409,6 +426,7 @@ pub fn bootstrap_with_form(
         budget: Arc::new(budget),
         virtual_keys: Arc::new(Mutex::new(virtual_keys)),
         event_log: Arc::new(event_log),
+        privacy_store: Arc::new(privacy),
         accounts,
     })
 }
