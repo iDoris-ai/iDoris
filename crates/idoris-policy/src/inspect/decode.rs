@@ -220,10 +220,8 @@ fn decode_textual_escapes(input: &[u16]) -> Option<MappedView> {
         } else {
             1
         };
-        for at in i..i + literal {
-            view.units.push(input[at]);
-            view.origin.push((at, at + 1));
-        }
+        view.units.extend_from_slice(&input[i..i + literal]);
+        view.origin.extend((i..i + literal).map(|at| (at, at + 1)));
         i += literal;
     }
     found.then_some(view)
