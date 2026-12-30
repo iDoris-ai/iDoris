@@ -497,6 +497,7 @@ pub(crate) fn select_with_gate_snapshot_and_completion(
     let ctx = PolicyCtx {
         min_ram_gb: None,
         budget: None,
+        external: None,
     };
     let (decision, chosen) = idoris_policy::pipeline::decide_with_affinity_and_ready_selected(
         &request_profile,

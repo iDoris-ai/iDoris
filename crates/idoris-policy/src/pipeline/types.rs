@@ -1,12 +1,24 @@
 //! 管道用到的数据类型：请求画像、上下文、决策结果、拒绝原因。
 //! 逻辑（`decide`/`budget_stage`/`pick`）在同目录的 `mod.rs` 里。
 
+use std::collections::BTreeSet;
+
 use idoris_contracts::TaskProfile;
 use idoris_contracts::common::{Capability, FallbackPolicy, PrivacyClass};
 
 use crate::budget::BudgetView;
 use crate::privacy::effective_privacy;
 use crate::role::Role;
+
+/// 本次请求要走外部模型时，调用方已经算好的目的地约束。
+///
+/// `allowed_destinations` 里的值是 provider id，精确匹配。是否外部不看这个
+/// 列表，而看 [`crate::privacy::is_local_capable`]：不是可信本机的都算外部，
+/// 局域网也算。
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalRoute<'a> {
+    pub allowed_destinations: &'a BTreeSet<String>,
+}
 
 /// 调用方声明的请求画像 + 本次决策专属的上下文（角色、租户、内容收紧结果）。
 ///
@@ -48,12 +60,16 @@ impl RequestProfile {
     }
 }
 
-/// 决策管道运行所需的、与单次请求无关的上下文。
+/// 决策管道运行所需的上下文。`external` 随本次请求变化。
 #[derive(Clone, Copy, Default)]
 pub struct PolicyCtx<'a> {
     /// 目录/硬件门槛（`recommend.ts` 的 `minRamGb`）。省略表示不做硬件过滤。
     pub min_ram_gb: Option<f64>,
     pub budget: Option<&'a dyn BudgetView>,
+    /// `None`：选路与以前逐项相同。`Some` 只在有效隐私仍是 `Any` 时生效：
+    /// 丢掉不在允许列表里的外部候选，并且选择时外部优先。有效隐私是
+    /// `LocalOnly`（含内容收紧）时整字段忽略，绝不放宽。
+    pub external: Option<ExternalRoute<'a>>,
 }
 
 /// 管道中候选集合变空的阶段，用于 [`Rejection::NoEligibleCandidate`]。
