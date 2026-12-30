@@ -1181,6 +1181,7 @@ version = "0.8.0"
 dependencies = [
  "idoris-contracts",
  "proptest",
+ "serde_json",
  "url",
 ]
 

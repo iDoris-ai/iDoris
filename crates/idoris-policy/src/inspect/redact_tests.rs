@@ -197,12 +197,13 @@ fn streaming_refuses_an_overflowed_placeholder_prefix_like_batch() {
     }
 }
 
-/// U3: §1.4 asks for a set comparison. A swallowed, lowercased or de-bracketed
-/// placeholder is a mangled one and must be refused.
+/// U3: a lowercased or de-bracketed placeholder is a mangled one and must be
+/// refused; one the reply never used is fine (data-protection.md §3 step 10).
 #[test]
-fn restore_refuses_missing_lowercased_and_debracketed_placeholders() {
+fn restore_accepts_missing_but_refuses_lowercased_and_debracketed_placeholders() {
     let r = redacted("请联系 13812345678");
-    for mangled in ["电话 已省略", "电话 [cn_mobile_1]", "电话 CN_MOBILE1"] {
+    assert_eq!(r.restore("电话 已省略").unwrap(), "电话 已省略");
+    for mangled in ["电话 [cn_mobile_1]", "电话 CN_MOBILE1"] {
         assert_eq!(
             r.restore(mangled).unwrap_err(),
             RestoreError::MangledPlaceholder,
@@ -219,12 +220,11 @@ fn restore_refuses_missing_lowercased_and_debracketed_placeholders() {
 }
 
 /// N1: the streaming path must reach the same verdict as batch `restore` for the
-/// three U3 rows. Before this, only the batch path refused them.
+/// U3 rows. Before this, only the batch path refused them.
 #[test]
 fn streaming_refuses_the_same_mangled_placeholders_as_batch() {
     let r = redacted("请联系 13812345678");
     for mangled in [
-        "电话 已省略",        // placeholder swallowed entirely
         "电话 [cn_mobile_1]", // wrong case
         "电话 CN_MOBILE1",    // de-bracketed and de-underscored
         // The real placeholder is present *and* a wrong-case twin is too: only
@@ -354,7 +354,7 @@ fn allocator_skips_bare_normalized_name_collisions() {
 fn parser_contract_at_every_two_and_three_chunk_utf8_boundary() {
     let r = redacted("电话 13812345678");
     let mut rows = vec![
-        ("电话 已省略".to_owned(), false),
+        ("电话 已省略".to_owned(), true),
         ("电话 [cn_mobile_1]".into(), false),
         ("电话 CN_MOBILE1".into(), false),
         ("[CN_MOBILE_1] [cn_mobile_1]".into(), false),
@@ -435,9 +435,9 @@ fn literal_collisions_nested_literals_and_long_literals_round_trip_at_every_spli
 }
 
 #[test]
-fn completeness_is_set_based_and_errors_poison_streams() {
+fn repeated_or_unused_placeholders_pass_and_errors_poison_streams() {
     let r = redacted("13812345678 和 13987654321");
-    assert!(r.restore("[CN_MOBILE_1] [CN_MOBILE_1]").is_err());
+    assert!(r.restore("[CN_MOBILE_1] [CN_MOBILE_1]").is_ok());
     assert!(
         r.restore("[CN_MOBILE_1] [CN_MOBILE_2] [CN_MOBILE_1]")
             .is_ok()
