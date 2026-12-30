@@ -7,6 +7,8 @@
 //! /admin/api/v1/upstreams/{id}/start|stop|restart`, implemented in [`upstreams`].
 //! D1 PR-B adds `PUT /admin/api/v1/roles/{daily|deep}` (switch the managed oMLX card's role
 //! binding), implemented in [`crate::roles`].
+//! Data protection adds `GET`/`PUT /admin/api/v1/privacy/policy` and
+//! `GET /admin/api/v1/privacy/audit` ([`crate::privacy_admin`]).
 
 mod upstreams;
 
@@ -254,6 +256,17 @@ pub fn build_admin_app_with_engines(
     token: SharedAdminToken,
     engines: Option<Arc<EngineManager>>,
 ) -> Router {
+    // 云形态的请求不经过 `egress`：能存下策略却不执行，比没有这个接口更糟，所以不挂。
+    let privacy = if state.cloud.is_some() || state.cloud_ingress.is_some() {
+        Router::new()
+    } else {
+        Router::new()
+            .route(
+                "/privacy/policy",
+                get(admin_get_privacy_policy).put(admin_put_privacy_policy),
+            )
+            .route("/privacy/audit", get(admin_get_privacy_audit))
+    };
     let state = AdminHttpState {
         app: Arc::new(state),
         token,
@@ -265,6 +278,7 @@ pub fn build_admin_app_with_engines(
         .route("/models", get(admin_models))
         .route("/roles", get(admin_roles))
         .route("/roles/{role}", put(admin_switch_role))
+        .merge(privacy)
         .route("/runtimes", get(admin_runtimes))
         .route("/upstreams", get(upstreams::list))
         .route("/upstreams/{id}/start", post(upstreams::start))
@@ -454,6 +468,32 @@ async fn admin_models(State(state): State<AdminHttpState>) -> Json<AdminModelsRe
 
 async fn admin_roles(State(state): State<AdminHttpState>) -> Json<AdminRolesResponse> {
     Json(AdminRolesResponse(roles(&state.app)))
+}
+
+/// `GET /admin/api/v1/privacy/policy`。见 [`crate::privacy_admin`]。
+async fn admin_get_privacy_policy(
+    State(state): State<AdminHttpState>,
+    headers: HeaderMap,
+) -> Response {
+    crate::privacy_admin::get_policy(&state.app, &headers).await
+}
+
+/// `PUT /admin/api/v1/privacy/policy`。见 [`crate::privacy_admin`]。
+async fn admin_put_privacy_policy(
+    State(state): State<AdminHttpState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    crate::privacy_admin::put_policy(&state.app, &headers, &body).await
+}
+
+/// `GET /admin/api/v1/privacy/audit`。见 [`crate::privacy_admin`]。
+async fn admin_get_privacy_audit(
+    State(state): State<AdminHttpState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    crate::privacy_admin::get_audit(&state.app, &headers, uri.query()).await
 }
 
 /// `PUT /admin/api/v1/roles/{role}`（D1 PR-B）：见 [`crate::roles`]。

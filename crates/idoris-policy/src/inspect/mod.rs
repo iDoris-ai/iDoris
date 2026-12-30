@@ -32,6 +32,7 @@
 //! 非拉丁文本旁边的原文密钥，仍然由原文视图保住。
 
 mod decode;
+mod kind;
 mod l0;
 mod normalize;
 pub mod redact;
@@ -39,13 +40,20 @@ pub mod redact;
 mod redact_tests;
 mod secrets;
 #[cfg(test)]
+mod segment_tests;
+#[cfg(test)]
 mod tests;
 mod tokens;
+
+use std::collections::BTreeMap;
+use std::fmt;
 
 use idoris_contracts::common::PrivacyClass;
 use idoris_contracts::inspect::{
     FindingKind, InspectAction, InspectFinding, InspectResponse, InspectSpan, Sensitivity,
 };
+
+pub use kind::{EntityKind, SemanticKind};
 
 /// 默认输入上限（UTF-16 code unit）。超过即按 X-1 整段拒绝。
 pub const DEFAULT_MAX_INPUT_UTF16: usize = 256 * 1024;
@@ -57,7 +65,7 @@ pub struct InspectCtx {
     pub declared: PrivacyClass,
     /// 租户策略是否允许这条请求出网。
     pub remote_allowed: bool,
-    /// 调用方是否显式同意可逆脱敏（docs/15 §1.3 REDACT 的前提）。
+    /// 管理员是否开启了脱敏外发（docs/design/data-protection.md §4，REDACT 的前提）。
     pub redact_consent: bool,
     /// 输入上限（UTF-16 code unit）。
     pub max_input_utf16: usize,
@@ -390,8 +398,12 @@ pub(crate) struct Hit {
 
 /// 对一段输入做完整的闸一判定：L0 扫描 → 敏感度取最大值 → L2 动作。
 pub fn inspect(input: &str, ctx: &InspectCtx) -> InspectResponse {
+    inspect_with_status(input, ctx).0
+}
+
+fn inspect_with_status(input: &str, ctx: &InspectCtx) -> (InspectResponse, ScanStatus) {
     if exceeds_limit(input, ctx.max_input_utf16) {
-        return InspectResponse {
+        let response = InspectResponse {
             sensitivity: Sensitivity::S3,
             findings: vec![InspectFinding {
                 kind: FindingKind::InputLimitExceeded,
@@ -399,6 +411,7 @@ pub fn inspect(input: &str, ctx: &InspectCtx) -> InspectResponse {
             }],
             action: InspectAction::Block,
         };
+        return (response, ScanStatus::InputTooLarge);
     }
     let units: Vec<u16> = input.encode_utf16().collect();
     let hits = scan_all_views(&units, l0::scan);
@@ -416,7 +429,7 @@ pub fn inspect(input: &str, ctx: &InspectCtx) -> InspectResponse {
     let action = if opaque {
         InspectAction::Block
     } else {
-        decide_action(&hits, sensitivity, ctx)
+        decide_action(&hits, ctx)
     };
     let findings = hits
         .iter()
@@ -428,11 +441,144 @@ pub fn inspect(input: &str, ctx: &InspectCtx) -> InspectResponse {
             }),
         })
         .collect();
-    InspectResponse {
+    let status = if opaque {
+        ScanStatus::OpaqueDataUrl
+    } else {
+        ScanStatus::Complete
+    };
+    let response = InspectResponse {
         sensitivity,
         findings,
         action,
+    };
+    (response, status)
+}
+
+/// 请求体里的一个字符串。JSON 对象键、数字的 `replaceable` 为 `false`：参与
+/// 扫描，但不能换成占位符。
+#[derive(Clone, Copy)]
+pub struct Segment<'a> {
+    pub text: &'a str,
+    pub replaceable: bool,
+}
+
+/// Never prints the text itself.
+impl fmt::Debug for Segment<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Segment")
+            .field("text_bytes", &self.text.len())
+            .field("replaceable", &self.replaceable)
+            .finish()
     }
+}
+
+/// L1 的一条命中，位置是片段内的 UTF-16 code unit。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticHit {
+    pub segment: usize,
+    pub start: usize,
+    pub length: usize,
+    pub kind: SemanticKind,
+}
+
+/// L0 有没有完整看过输入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanStatus {
+    Complete,
+    /// 拼接后超过上限，整段没有扫描（X-1）。
+    InputTooLarge,
+    /// 含 base64 data URL，其载荷读不了；其余文本的命中仍然有效。
+    OpaqueDataUrl,
+}
+
+/// 片段内的 UTF-16 位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentSpan {
+    pub segment: usize,
+    pub start: usize,
+    pub length: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentHit {
+    pub kind: FindingKind,
+    /// `None`：命中跨过片段边界，无法替换。
+    pub span: Option<SegmentSpan>,
+}
+
+/// 整个请求体的 L0 结果，不含任何原文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentScan {
+    /// 对拼接文本的判定；其中的 span 是拼接文本的坐标。
+    pub response: InspectResponse,
+    pub status: ScanStatus,
+    pub hits: Vec<SegmentHit>,
+}
+
+impl SegmentScan {
+    /// 按审计名统计命中数。
+    pub fn kind_counts(&self) -> BTreeMap<&'static str, usize> {
+        count_kinds(self.hits.iter().map(|hit| EntityKind::Rule(hit.kind)))
+    }
+}
+
+fn count_kinds(kinds: impl Iterator<Item = EntityKind>) -> BTreeMap<&'static str, usize> {
+    let mut counts = BTreeMap::new();
+    for kind in kinds {
+        *counts.entry(kind.as_str()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// 把所有片段拼起来做一次完整的 L0，再把命中映射回片段。每个片段后面跟一个
+/// NUL，值与值不会粘成新的实体；上限按拼接后的总长（含 NUL）计算。
+pub fn inspect_segments(segments: &[Segment<'_>], ctx: &InspectCtx) -> SegmentScan {
+    let (response, status) = inspect_with_status(&join(segments.iter().map(|s| s.text)), ctx);
+    // 各片段在拼接文本里的 `[start, end)`，不含结尾的 NUL。
+    let mut bounds = Vec::with_capacity(segments.len());
+    let mut next = 0;
+    for segment in segments {
+        let end = next + segment.text.encode_utf16().count();
+        bounds.push((next, end));
+        next = end + 1;
+    }
+    let hits = response
+        .findings
+        .iter()
+        .filter(|finding| finding.kind != FindingKind::InputLimitExceeded)
+        .map(|finding| SegmentHit {
+            kind: finding.kind,
+            span: finding.span.and_then(|span| locate(&bounds, span)),
+        })
+        .collect();
+    SegmentScan {
+        response,
+        status,
+        hits,
+    }
+}
+
+fn join<'a>(texts: impl Iterator<Item = &'a str>) -> String {
+    let mut joined = String::new();
+    for text in texts {
+        joined.push_str(text);
+        joined.push('\0');
+    }
+    joined
+}
+
+fn locate(bounds: &[(usize, usize)], span: InspectSpan) -> Option<SegmentSpan> {
+    let start = usize::try_from(span.start).ok()?;
+    let length = usize::try_from(span.length).ok()?;
+    let segment = bounds
+        .partition_point(|&(first, _)| first <= start)
+        .checked_sub(1)?;
+    let (first, end) = bounds[segment];
+    (start.checked_add(length)? <= end).then_some(SegmentSpan {
+        segment,
+        start: start - first,
+        length,
+    })
 }
 
 /// Share the exact normalization/HKID policy between plaintext and decoded
@@ -572,14 +718,18 @@ fn exceeds_limit(input: &str, max_input_utf16: usize) -> bool {
 }
 
 /// L2：docs/15 §1.3 的三种动作。顺序即语义——任何一条不满足都落在 BLOCK。
-fn decide_action(hits: &[Hit], sensitivity: Sensitivity, ctx: &InspectCtx) -> InspectAction {
+/// 能否脱敏只看类别（docs/design/data-protection.md §4），不看敏感度。
+fn decide_action(hits: &[Hit], ctx: &InspectCtx) -> InspectAction {
     if ctx.declared == PrivacyClass::LocalOnly || !ctx.remote_allowed {
         return InspectAction::Block;
     }
     if hits.is_empty() {
         return InspectAction::Allow;
     }
-    if sensitivity == Sensitivity::S3 || !ctx.redact_consent {
+    let redactable = hits
+        .iter()
+        .all(|hit| EntityKind::Rule(hit.kind).is_redactable());
+    if !redactable || !ctx.redact_consent {
         return InspectAction::Block;
     }
     InspectAction::Redact

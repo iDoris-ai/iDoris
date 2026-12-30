@@ -23,8 +23,8 @@ pub mod role;
 pub use budget::{BudgetSnapshot, BudgetView};
 pub use card::{AdmissionStatus, Card};
 pub use pipeline::{
-    Decision, Degradation, PolicyCtx, ReasonCode, Rejection, RequestProfile, Stage, decide,
-    decide_with_affinity, decide_with_affinity_and_ready,
+    Decision, Degradation, ExternalRoute, PolicyCtx, ReasonCode, Rejection, RequestProfile, Stage,
+    decide, decide_with_affinity, decide_with_affinity_and_ready,
 };
 pub use privacy::{
     SUBSCRIPTION_PROVIDER_ID, effective_privacy, effective_served_locality,

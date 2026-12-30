@@ -98,6 +98,12 @@ pub(crate) struct Inspection {
     pub failed: bool,
     /// Opaque content pinned `any` and the text scan found nothing else.
     pub uninspectable: bool,
+    /// `false` only for a tenant with a privacy policy whose request was
+    /// settled before any scan; `response` then says nothing about it.
+    pub scanned: bool,
+    /// Why a tenant's privacy policy kept the request local (`egress`). The
+    /// flags above stay `false` for such tenants, except `tightened`.
+    pub policy_reason: Option<&'static str>,
 }
 
 /// Inspects every object key, string and number in `body` — content parts,
@@ -209,14 +215,6 @@ pub(crate) fn inspect_body(
         out.push_str(text);
         out.push('\0');
     }
-    fn is_data_url(text: &str) -> bool {
-        let bytes = text.as_bytes();
-        bytes.len() >= 5
-            && bytes[..5].eq_ignore_ascii_case(b"data:")
-            && bytes
-                .windows(b";base64,".len())
-                .any(|window| window.eq_ignore_ascii_case(b";base64,"))
-    }
     let mut text = String::new();
     let mut opaque = body.get("input").is_some_and(is_integer_token_array);
     collect(body, &mut text, &mut opaque, false, false);
@@ -238,10 +236,21 @@ pub(crate) fn inspect_body(
         tightened,
         response,
         effective,
+        scanned: true,
+        policy_reason: None,
     }
 }
 
-const READABLE_PART_TYPES: &[&str] = &[
+pub(crate) fn is_data_url(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 5
+        && bytes[..5].eq_ignore_ascii_case(b"data:")
+        && bytes
+            .windows(b";base64,".len())
+            .any(|window| window.eq_ignore_ascii_case(b";base64,"))
+}
+
+pub(crate) const READABLE_PART_TYPES: &[&str] = &[
     "text",
     "input_text",
     "output_text",
@@ -259,12 +268,12 @@ const READABLE_PART_TYPES: &[&str] = &[
 ];
 
 /// Part types whose `input` holds arbitrary tool arguments.
-const TOOL_CALL_PART_TYPES: &[&str] = &["tool_use", "server_tool_use", "mcp_tool_use"];
+pub(crate) const TOOL_CALL_PART_TYPES: &[&str] = &["tool_use", "server_tool_use", "mcp_tool_use"];
 
 /// Keys whose subtree is a tool / response schema.
-const SCHEMA_KEYS: &[&str] = &["input_schema", "parameters", "json_schema"];
+pub(crate) const SCHEMA_KEYS: &[&str] = &["input_schema", "parameters", "json_schema"];
 
-const OPAQUE_MEDIA_KEYS: &[&str] = &[
+pub(crate) const OPAQUE_MEDIA_KEYS: &[&str] = &[
     "image_url",
     "audio_url",
     "video_url",
@@ -273,7 +282,7 @@ const OPAQUE_MEDIA_KEYS: &[&str] = &[
     "file",
 ];
 
-const MEDIA_TYPE_NAMES: &[&str] = &[
+pub(crate) const MEDIA_TYPE_NAMES: &[&str] = &[
     "image_url",
     "input_image",
     "image",
@@ -291,7 +300,7 @@ const MEDIA_TYPE_NAMES: &[&str] = &[
     "inline_data",
 ];
 
-fn is_integer_token_array(value: &serde_json::Value) -> bool {
+pub(crate) fn is_integer_token_array(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Array(items) => {
             (!items.is_empty() && items.iter().all(|item| item.is_i64() || item.is_u64()))
@@ -303,7 +312,7 @@ fn is_integer_token_array(value: &serde_json::Value) -> bool {
 }
 
 /// Bodies this large are scanned away from the async request worker.
-const OFF_WORKER_BYTES: usize = 32 * 1024;
+pub(crate) const OFF_WORKER_BYTES: usize = 32 * 1024;
 
 /// Inspects a request body inline when small and on Tokio's blocking pool when large.
 /// A blocking-task failure pins the request to local_only with S3/BLOCK.
@@ -347,6 +356,8 @@ fn failed_inspection(declared: PrivacyClass) -> Inspection {
         killed: false,
         failed: true,
         uninspectable: false,
+        scanned: true,
+        policy_reason: None,
     }
 }
 
@@ -368,16 +379,20 @@ pub(crate) async fn append_inspected(
         }
     }
     let mut metadata = std::collections::BTreeMap::new();
-    metadata.insert(
-        "sensitivity".to_string(),
-        serde_json::to_value(inspection.response.sensitivity).map_err(|_| ())?,
-    );
+    if inspection.scanned {
+        metadata.insert(
+            "sensitivity".to_string(),
+            serde_json::to_value(inspection.response.sensitivity).map_err(|_| ())?,
+        );
+    }
     metadata.insert(
         "privacy".to_string(),
         serde_json::to_value(inspection.effective).map_err(|_| ())?,
     );
     metadata.insert("labels".to_string(), serde_json::Value::Array(labels));
-    let reason = if inspection.failed {
+    let reason = if inspection.policy_reason.is_some() {
+        inspection.policy_reason
+    } else if inspection.failed {
         Some("inspect_failed")
     } else if inspection.killed {
         Some("remote_kill_switch")

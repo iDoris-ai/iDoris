@@ -17,8 +17,8 @@ use idoris_contracts::ComponentCard;
 use idoris_contracts::load_policy::{Admission, Keepalive, LoadMode, LoadPolicy};
 use idoris_contracts::provider::Locality;
 use idoris_policy::{
-    AdmissionStatus, Card, Decision, PolicyCtx, ROLES, ReasonCode, Rejection, RequestProfile,
-    effective_served_locality,
+    AdmissionStatus, Card, Decision, ExternalRoute, PolicyCtx, ROLES, ReasonCode, Rejection,
+    RequestProfile, effective_served_locality,
 };
 use idoris_tenancy::budget::{BudgetError, BudgetLedger, ReservationId};
 use tokio_util::sync::CancellationToken;
@@ -222,6 +222,11 @@ fn fixed_subscription_roles(component: &ComponentCard) -> bool {
         .is_some_and(|extensions| extensions.contains_key("idoris_role_models"))
 }
 
+/// 交给它处理就算外发：不是可信本机（局域网、订阅中转、云端都算外部）。
+pub(crate) fn is_external(component: &ComponentCard) -> bool {
+    !idoris_policy::privacy::is_local_capable(&candidate(component, "", 0))
+}
+
 fn candidate(component: &ComponentCard, prompt: &str, completion: u64) -> Card {
     let models = role_models(component).unwrap_or_default();
     Card {
@@ -380,6 +385,7 @@ pub(crate) fn select_with_gate_fallback(
         blocked,
         budget::RESERVED_COMPLETION_TOKENS,
         content_tightened,
+        None,
     )
 }
 
@@ -393,6 +399,7 @@ pub(crate) fn select_with_gate_fallback_and_completion(
     blocked: &[bool],
     completion: u64,
     content_tightened: bool,
+    external: Option<ExternalRoute<'_>>,
 ) -> Result<Selected, DispatchError> {
     match select_with_gate_snapshot_and_completion(
         cards,
@@ -403,6 +410,7 @@ pub(crate) fn select_with_gate_fallback_and_completion(
         blocked,
         completion,
         content_tightened,
+        external,
     ) {
         Err(DispatchError::Rejection(_)) => {
             let fallback: Vec<bool> = cards
@@ -419,6 +427,7 @@ pub(crate) fn select_with_gate_fallback_and_completion(
                 &fallback,
                 completion,
                 content_tightened,
+                external,
             )
         }
         result => result,
@@ -443,6 +452,7 @@ pub(crate) fn select_with_gate_snapshot(
         blocked,
         budget::RESERVED_COMPLETION_TOKENS,
         content_tightened,
+        None,
     )
 }
 
@@ -456,6 +466,7 @@ pub(crate) fn select_with_gate_snapshot_and_completion(
     blocked: &[bool],
     completion: u64,
     content_tightened: bool,
+    external: Option<ExternalRoute<'_>>,
 ) -> Result<Selected, DispatchError> {
     assert_eq!(
         cards.len(),
@@ -497,6 +508,7 @@ pub(crate) fn select_with_gate_snapshot_and_completion(
     let ctx = PolicyCtx {
         min_ram_gb: None,
         budget: None,
+        external,
     };
     let (decision, chosen) = idoris_policy::pipeline::decide_with_affinity_and_ready_selected(
         &request_profile,
@@ -995,6 +1007,8 @@ pub(crate) struct LocalExecutionContext<'a> {
     /// Id of the virtual key that authenticated this request; `None` when no
     /// virtual key is involved. The reservation is recorded under it (S1).
     budget_key_id: Option<&'a str>,
+    /// Told right before the request body is handed to the selected backend.
+    egress: Option<&'a crate::egress::Egress>,
 }
 
 impl<'a> LocalExecutionContext<'a> {
@@ -1018,6 +1032,7 @@ impl<'a> LocalExecutionContext<'a> {
             budget_settled_event,
             headroom_breach_confirmed: false,
             budget_key_id: None,
+            egress: None,
         }
     }
 }
@@ -1027,6 +1042,11 @@ impl<'a> LocalExecutionContext<'a> {
     /// instead of the no-key placeholder (see [`budget::BudgetIdentity`]).
     pub(crate) fn with_budget_key_id(mut self, key_id: Option<&'a str>) -> Self {
         self.budget_key_id = key_id;
+        self
+    }
+
+    pub(crate) fn with_egress(mut self, egress: Option<&'a crate::egress::Egress>) -> Self {
+        self.egress = egress;
         self
     }
 
@@ -1216,6 +1236,7 @@ async fn prepare_local<'a>(
         budget_settled_event,
         headroom_breach_confirmed,
         budget_key_id,
+        egress,
     } = execution;
     let tenant_id = profile.tenant_id.as_deref();
     let prompt = input.prompt;
@@ -1336,6 +1357,9 @@ async fn prepare_local<'a>(
         && crate::append_dispatched(context, selected).await.is_err()
     {
         return Err(ObservedDispatchError::EventLogUnavailable);
+    }
+    if let Some(egress) = egress {
+        egress.sending(&selected.card);
     }
 
     Ok(PreparedLocal::Ready(Box::new(PreparedDispatch {

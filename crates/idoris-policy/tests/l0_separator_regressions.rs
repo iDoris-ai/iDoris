@@ -326,7 +326,7 @@ fn g2_period_tab_slash_resident_ids_are_s3_exact_span() {
         FindingKind::CnResidentId,
     );
     let downgraded = inspect("110105.19491231.0001", &open_ctx());
-    assert_eq!(downgraded.action, InspectAction::Redact);
+    assert_eq!(downgraded.action, InspectAction::Block);
     assert_eq!(downgraded.sensitivity, Sensitivity::S2);
     assert_eq!(
         downgraded.findings,
@@ -357,14 +357,14 @@ fn taiwan_resident_830000_follows_id_checksum_rules() {
         FindingKind::CnResidentId,
     );
     let downgraded = inspect("830000199001011230", &open_ctx());
-    assert_eq!(downgraded.action, InspectAction::Redact);
+    assert_eq!(downgraded.action, InspectAction::Block);
     assert_eq!(downgraded.sensitivity, Sensitivity::S2);
     assert_eq!(
         downgraded.findings,
         [finding(FindingKind::CnResidentId, 0, 18)]
     );
     let formatted = inspect("830000.19900101.1230", &open_ctx());
-    assert_eq!(formatted.action, InspectAction::Redact);
+    assert_eq!(formatted.action, InspectAction::Block);
     assert_eq!(formatted.sensitivity, Sensitivity::S2);
     assert_eq!(
         formatted.findings,

@@ -280,6 +280,7 @@ fn intent_needs_remote_budget_exhausted_without_fallback_is_terminal_402() {
     let ctx = PolicyCtx {
         min_ram_gb: None,
         budget: Some(&over_budget),
+        external: None,
     };
     match decide(&req, &cards, &ctx) {
         Err(Rejection::BudgetExceeded {
@@ -312,6 +313,7 @@ fn intent_needs_remote_budget_exhausted_with_fallback_degrades_to_local() {
     let ctx = PolicyCtx {
         min_ram_gb: None,
         budget: Some(&over_budget),
+        external: None,
     };
     let decision = decide(&req, &cards, &ctx).unwrap();
     assert_eq!(decision.chosen_id, "deep-local");
@@ -342,6 +344,7 @@ fn budget_exceeded_natural_pick_is_paid_without_declared_fallback_is_terminal_40
     let ctx = PolicyCtx {
         min_ram_gb: None,
         budget: Some(&over_budget),
+        external: None,
     };
     match decide(&req, &cards, &ctx) {
         Err(Rejection::BudgetExceeded {
@@ -369,6 +372,7 @@ fn budget_exceeded_without_fallback_still_succeeds_when_the_natural_pick_is_free
     let ctx = PolicyCtx {
         min_ram_gb: None,
         budget: Some(&over_budget),
+        external: None,
     };
     let decision = decide(&req, &cards, &ctx).unwrap();
     assert_eq!(decision.chosen_id, "deep-local");
@@ -393,6 +397,7 @@ fn blocked_paid_candidate_never_reaches_the_budget_gate() {
     let ctx = PolicyCtx {
         min_ram_gb: None,
         budget: Some(&over_budget),
+        external: None,
     };
     let decision = decide(&req, &cards, &ctx).unwrap();
     assert_eq!(decision.chosen_id, "deep-local");
@@ -413,6 +418,7 @@ fn balance_less_than_this_picks_cost_rejects_even_when_not_globally_over() {
     let ctx = PolicyCtx {
         min_ram_gb: None,
         budget: Some(&ctx_budget),
+        external: None,
     };
     match decide(&req, &[remote], &ctx) {
         Err(Rejection::BudgetExceeded {
@@ -473,6 +479,7 @@ fn budget_scope_all_rejects_even_free_candidates_regardless_of_fallback() {
     let ctx = PolicyCtx {
         min_ram_gb: None,
         budget: Some(&over_budget),
+        external: None,
     };
     assert!(matches!(
         decide(&req, &cards, &ctx),
@@ -581,6 +588,7 @@ fn auto_role_still_applies_min_ram_gb_threshold() {
     let ctx = PolicyCtx {
         min_ram_gb: Some(16.0),
         budget: None,
+        external: None,
     };
     assert_eq!(
         decide(&req, &[too_big], &ctx),

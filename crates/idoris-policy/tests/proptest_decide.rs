@@ -10,9 +10,13 @@ use idoris_contracts::component_card::{Egress, Form};
 use idoris_contracts::provider::{Cost, Family, Locality, ProviderDescriptor};
 use idoris_contracts::tenant::BudgetScope;
 use idoris_contracts::{ComponentCard, TaskProfile};
+use std::collections::BTreeSet;
+
+use idoris_policy::privacy::is_local_capable;
 use idoris_policy::{
-    AdmissionStatus, BudgetSnapshot, BudgetView, Card, Degradation, PolicyCtx, ReasonCode,
-    Rejection, RequestProfile, Role, decide, effective_privacy, effective_served_locality,
+    AdmissionStatus, BudgetSnapshot, BudgetView, Card, Degradation, ExternalRoute, PolicyCtx,
+    ReasonCode, Rejection, RequestProfile, Role, decide, effective_privacy,
+    effective_served_locality,
 };
 use proptest::prelude::*;
 
@@ -330,7 +334,7 @@ proptest! {
             content_tightening: None,
         };
         let budget = FixedBudget(snapshot);
-        let ctx = PolicyCtx { min_ram_gb: None, budget: Some(&budget) };
+        let ctx = PolicyCtx { min_ram_gb: None, budget: Some(&budget), external: None };
         match decide(&req, &cards, &ctx) {
             Ok(decision) => {
                 prop_assert!(!decision.reason_codes.contains(&ReasonCode::BudgetNoTenantContext));
@@ -373,7 +377,7 @@ proptest! {
             content_tightening: None,
         };
         let budget = FixedBudget(snapshot);
-        let ctx = PolicyCtx { min_ram_gb: None, budget: Some(&budget) };
+        let ctx = PolicyCtx { min_ram_gb: None, budget: Some(&budget), external: None };
         if let Ok(decision) = decide(&req, &cards, &ctx) {
             let has_budget_fallback = decision
                 .degradations
@@ -422,7 +426,7 @@ proptest! {
             content_tightening: None,
         };
         let budget = FixedBudget(snapshot);
-        let ctx = PolicyCtx { min_ram_gb: None, budget: Some(&budget) };
+        let ctx = PolicyCtx { min_ram_gb: None, budget: Some(&budget), external: None };
         if let Ok(decision) = decide(&req, &[paid, free], &ctx)
             && decision.chosen_id == "free"
         {
@@ -431,6 +435,58 @@ proptest! {
                 .iter()
                 .any(|d| matches!(d, Degradation::BudgetFallback { .. }));
             prop_assert!(has_budget_fallback);
+        }
+    }
+
+    /// `external: Some` 时，选中的卡要么是可信本机，要么 provider id 精确落在
+    /// 允许的目的地里。不允许的外部（含自称 loopback 的 spawn_cli）不能被选中。
+    #[test]
+    fn external_route_only_selects_a_local_card_or_an_allowed_destination(
+        cards in cards_strategy(),
+        local_only in any::<bool>(),
+        allow_fallback in any::<bool>(),
+        role in prop::option::of(role_strategy()),
+        include in prop::collection::vec(any::<bool>(), 0..8),
+    ) {
+        let allowed: BTreeSet<String> = cards
+            .iter()
+            .zip(include.iter().chain(std::iter::repeat(&false)))
+            .filter(|&(_, keep)| *keep)
+            .map(|(card, _)| card.id().to_string())
+            .collect();
+        let req = RequestProfile {
+            task: TaskProfile {
+                privacy: Some(if local_only {
+                    PrivacyClass::LocalOnly
+                } else {
+                    PrivacyClass::Any
+                }),
+                intent: None,
+                complexity: None,
+                capabilities: Some(vec![Capability::Chat]),
+                fallback: if allow_fallback {
+                    Some(FallbackPolicy::NextInChain)
+                } else {
+                    None
+                },
+            },
+            role,
+            tenant_id: None,
+            content_tightening: None,
+        };
+        let ctx = PolicyCtx {
+            min_ram_gb: None,
+            budget: None,
+            external: Some(ExternalRoute {
+                allowed_destinations: &allowed,
+            }),
+        };
+        if let Ok(decision) = decide(&req, &cards, &ctx) {
+            let chosen = cards.iter().find(|card| card.id() == decision.chosen_id);
+            prop_assert!(chosen.is_some());
+            if let Some(chosen) = chosen {
+                prop_assert!(is_local_capable(chosen) || allowed.contains(chosen.id()));
+            }
         }
     }
 }

@@ -105,7 +105,7 @@ fn id_with_wrong_check_digit_is_downgraded_not_dropped() {
     let response = inspect("110105194912310021", &open_ctx());
     assert_eq!(kinds(&response), [FindingKind::CnResidentId]);
     assert_eq!(response.sensitivity, Sensitivity::S2);
-    assert_eq!(response.action, InspectAction::Redact);
+    assert_eq!(response.action, InspectAction::Block);
 }
 
 #[test]
@@ -349,7 +349,7 @@ fn unified_social_credit_code_requires_mod31_check() {
         "9144030071526726XG",
         Sensitivity::S1,
     );
-    assert_eq!(inspect(ok, &open_ctx()).action, InspectAction::Redact);
+    assert_eq!(inspect(ok, &open_ctx()).action, InspectAction::Block);
     assert_none("91350100M000100Y44", FindingKind::CnUnifiedSocialCreditCode);
     // 校验位对，但第 3–8 位行政区划不是数字。
     assert_none("91AB0100M000100Y4T", FindingKind::CnUnifiedSocialCreditCode);
@@ -560,7 +560,7 @@ fn credential_windows_paths_preserve_original_spans() {
                 expected,
                 Sensitivity::S2,
             );
-            assert_eq!(inspect(&input, &open_ctx()).action, InspectAction::Redact);
+            assert_eq!(inspect(&input, &open_ctx()).action, InspectAction::Block);
         }
     }
     for path in [
@@ -706,7 +706,7 @@ fn credential_serialized_env_escapes_keep_original_spans() {
             Sensitivity::S2,
         );
         let response = inspect(&input, &open_ctx());
-        assert_eq!(response.action, InspectAction::Redact, "{input}");
+        assert_eq!(response.action, InspectAction::Block, "{input}");
         let start = input.find(expected).unwrap();
         assert_eq!(
             response.findings[0].span.unwrap().start,
@@ -730,7 +730,7 @@ fn credential_serialized_windows_separators() {
             &path[2..],
             Sensitivity::S2,
         );
-        assert_eq!(inspect(&input, &open_ctx()).action, InspectAction::Redact);
+        assert_eq!(inspect(&input, &open_ctx()).action, InspectAction::Block);
     }
 }
 
@@ -777,7 +777,7 @@ fn credential_paths_after_absolute_env_remain_covered() {
 fn assert_credential_paths_masked(text: &str, paths: &[&str]) {
     let input = format!("🚗😀 {text}");
     let response = inspect(&input, &open_ctx());
-    assert_eq!(response.action, InspectAction::Redact);
+    assert_eq!(response.action, InspectAction::Block);
     let mut masked: Vec<u16> = input.encode_utf16().collect();
     let mut covered_units = vec![false; masked.len()];
     for finding in &response.findings {
@@ -1401,12 +1401,7 @@ fn action_of_view(normalized: &super::normalize::Normalized, ctx: &InspectCtx) -
     for hit in &mut hits {
         (hit.start, hit.length) = normalized.original_span(hit.start, hit.length);
     }
-    let sensitivity = hits
-        .iter()
-        .map(|hit| hit.sensitivity)
-        .max()
-        .unwrap_or(Sensitivity::S0);
-    super::decide_action(&hits, sensitivity, ctx)
+    super::decide_action(&hits, ctx)
 }
 
 /// Findings of one view, mapped back to original coordinates.

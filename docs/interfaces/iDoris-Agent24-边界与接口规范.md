@@ -1,5 +1,7 @@
 # iDoris × Agent24 分工边界与接口数据规范
 
+> **文档修订 1.11（2026-12-30）**：新增 §2.15「数据保护」，只增不改：两个策略与审计管理接口、一个请求头、四个响应头和错误码 `restore_failed`。规则以 `docs/design/data-protection.md` 为准。wire 版本号随下一次发版再升，本修订不改 `CONTRACT_VERSION`。
+
 > **文档修订 1.10（wire 1.6.0，2026-12-30；iDoris v0.8.0）**：新增 §2.14「常驻服务启动（D1）」，只增不改：iDoris 作为 Agent24 通用「常驻服务」加载时的契约（依据设计文档 `docs/agent/plans/d1-resident-service.md`，与 Agent24 主会话定稿）。PR-A 含启动参数与 `data_dir`、启动密钥、单端口、就绪与退出（含父进程检查）、内存预算、旧状态导入与发布锁片段；PR-B 增补 §2.14 第 8、9 条：`PUT /admin/api/v1/roles/{role}` 改日常/深度模型、`GET /admin/api/v1/roles` 返回每个角色当前绑定、首次自动配置。wire 契约升到 1.6.0：`CONTRACT_VERSION` 随 PR-B 升为 `1.6.0`（Rust、TS 与 conformance 三处一致），新增 `reason_code` 取值 `role_switch_in_progress`（409）与 `role_persist_failed`（500）。随 iDoris v0.8.0 生效。不改变任何已冻结条款。
 
 > **文档修订 1.9（wire 1.5.0，2026-12-28；owner 同日拍板，iDoris v0.7.3）**：只增不改。（1）`upstreams[].reason`（`/health` 与 Admin）新增取值 `engine_verify_timeout`，与 `state:"absent"` 配对：引擎的可执行文件在，但签名校验（`codesign --verify` 或 `codesign -d`，任一步）在时限内没跑完，多见于机器负载高时（oMLX.app 约 4 万个文件，平时约 5 秒，时限 60 秒）。签名校验结果缓存的清单遍历超时（§2.7.6 第 3 步）同样报这个原因码。这是「还没有结论」，不是「找不到引擎」，也不是签名错误：iDoris 约每 60 秒完整重查一次（所有权、端口、文件与签名检查一项不少），校验跑完并通过就转 `ready`，期间状态与原因保持不变、不计失败。签名真的不对（校验非零退出、团队不符等）与文件不存在仍是 `engine_not_found`，处理不变。iDoris 侧的事实只有这些；它不是终态原因，Agent24 界面不应把它当成「请安装引擎」。（2）**取代勘误六（8）与 §2.7.6 里「门控到点放弃的引擎冻结、要重启 iDoris」的口径**：门控到点放弃的托管引擎（`failed` + `startup_timeout`）同样约每 60 秒在后台完整重试一次：每次重试先确认半拉起的引擎已经停掉，起不来就回到 `failed` + `startup_timeout`（不发布 `starting`、不计 `failure_count`、不进熔断窗口），起来了就补建 Supervisor、首次采样成功才发布 `ready`。重试期间 Admin 的 `start` 仍是 409 `restart_required`（`restart_required:true`），恢复后解除。端口上的监听者在一个启动超时里答不上来、或端口情况反复变化直到超时（`unavailable` + `startup_timeout`）同样后台重试；后台重试里遇到 `port_in_use` 也继续重试，遇到配置性的失败（`budget_zero`、`base_unavailable`、`fence_pending`、模型目录取不到、`auth_required`、`auth_failed`）照常发布并停止重试。每次后台重试在 iDoris 日志里写一行。熔断（`failed` + `crash_loop`）降级放行之后仍冻结（日志写「已停止自动重试」）；没被冻结的熔断（曾经就绪、之后才熔断，或门控放行之前）仍每 60 秒半开重试一次（日志写「仍会每 60 秒再试一次」）；两种日志都写明可能的原因与恢复办法。不改 wire 字段。（3）§2.7.6 发现一步新增签名校验结果缓存（不改 wire）；新增 §2.11.6「建议给用户的提示」（文档，不进 wire）。`CONTRACT_VERSION` 升为 `1.5.0`，Rust、TS 与 conformance 三处一致；调用方仍按取值是否出现判断，对不认识的 `reason` 应容忍。
@@ -57,6 +59,7 @@
 
 | 标识 | 含义与基线 |
 |---|---|
+| 文档修订 `1.11`（2026-12-30） | 新增 §2.15 数据保护，随下一次发版生效（头部修订 1.11） |
 | 文档修订 `1.10`（2026-12-30） | 对应 wire `1.6.0`（iDoris v0.8.0）：新增 §2.14 常驻服务启动、`PUT /admin/api/v1/roles/{role}` 与 `GET roles` 的 `bound_model`（头部修订 1.10） |
 | 文档修订 `1.9`（2026-12-28） | 文字修订，对应 wire `1.5.0`（iDoris v0.7.3）：`upstreams[].reason` 新增 `engine_verify_timeout`；门控到点放弃的引擎改为后台低频重试（头部修订 1.9） |
 | 文档修订 `1.7`（2026-11-22） | 文字修订；不是服务 wire version。只改状态说法并记录 chat 放行口径（头部修订 1.7），不改契约内容 |
@@ -998,6 +1001,20 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的契约，iDoris v0.8.0
    在途请求：加载新模型期间绑定尚未切换，数据面请求仍按旧绑定路由；已经按旧绑定选卡、在途的请求继续在旧模型上完成，切换之后到达的请求按新绑定路由。任何失败都不改绑定，在途与后续请求都仍在原模型上。内存只够放下一个模型时，加载新模型会驱逐旧模型，此后若切换失败（例如写盘失败），绑定虽改回原值，旧模型已不在引擎里，之后的请求会重新冷加载旧模型。加载新模型这一段上限 190 秒（到点 504，绑定不变）；切换绑定和写回组件卡在这个期限之外、不会被中途取消，正常只需毫秒级。Agent24 客户端超时设 200 秒。`GET /admin/api/v1/roles` 在每个角色上新增当前绑定字段 `bound_model`：值为模型 id，未绑定为 `null`。
 
 9. **首次自动配置（PR-B）**：触发条件：组件目录里没有托管卡（在旧状态导入之后再判断）。触发时在打开组件目录、读卡之前**同步**完成：用进程内的 `setup omlx --managed` 逻辑生成托管卡，写到 `<data_dir>/components`。这一步只写文件、不连引擎：要找到并校验（含签名）oMLX 的 `omlx-cli`，正常不到 1 秒，签名首次校验约 6 秒，远低于 Agent24 的 60 秒就绪时限。失败（例如没装 oMLX）只在日志里记一行，不写任何文件，按现有组件目录继续启动。写好卡之后走正常启动：读卡、绑定端口（`/health` 返回 200）、由引擎管理器拉起引擎。`daily` 绑定 `recommend_chat` 的结果，但须该模型已安装，没安装就不绑；`deep` 留空。iDoris 不下载模型。`daily` 没有绑上时，`/health` 多一个字段 `daily_unbound_reason`（字符串）：推荐模型未安装是 `model_not_installed`，拿不到推荐是 `recommendation_unavailable`，推荐自己给出的原因原样照搬，首次配置失败时是 setup 的错误码；组件目录里已有非托管的 `omlx.yaml`、`subscription.yaml` 或伴生卡（用户自己写的，或导入来的旧卡）时，首次配置一个文件都不写、不覆盖它们，原因是 `unmanaged_cards_present`；绑上了或没有跑首次配置时这个字段不出现。引擎尚未就绪时，Agent24 按上第 4 条显示「准备中」；`daily_unbound_reason` 为 `model_not_installed` 时显示「缺模型」。
+
+### 2.15 数据保护（修订 1.11，随下一次发版生效）
+
+规则、取值和原因码的唯一来源是[数据保护设计](../design/data-protection.md) §3、§8，这里只列接口。**从没写过策略时，以下各项都不生效，行为与 v0.8.0 相同。**
+
+| 接口 | 说明 |
+|---|---|
+| `GET` / `PUT /admin/api/v1/privacy/policy` | 读写外发策略；第一次 `PUT` 之后不能回到「未设置」 |
+| `GET /admin/api/v1/privacy/audit?after=&limit=` | 按游标读审计，不含原值 |
+| 请求头 `X-iDoris-Destinations` | 本次准许的外部目的地；写过策略后，`any` 请求不带就改本机 |
+| 响应头 `x-idoris-privacy-outcome`、`x-idoris-privacy-reason`、`X-iDoris-Redacted`、`x-idoris-request-id` | 只出现在写过策略后的 `any` 请求上；`reason` 只在需要外部模型却改了本机时出现 |
+| 错误码 `restore_failed` | 非流式 502；流式发一个错误事件后结束，不发 `[DONE]` |
+
+管理接口的鉴权同其余 Admin 路由；租户头的规则见设计 §8 第 5 条。L1 语义识别（PR-2）上线之前，写过策略的请求凡需外发都改由本机处理，原因是 `semantic_check_unavailable`。
 
 ## 3. 拟议 v0.3.1 local_only 数据面切片（待联合验收）
 

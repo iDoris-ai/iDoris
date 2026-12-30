@@ -111,7 +111,7 @@ fn hyphen_variants_and_fullwidth_tails_do_not_break_email_or_env_detection() {
     assert_one(
         ".env\u{2010}x",
         FindingKind::CredentialPath,
-        InspectAction::Redact,
+        InspectAction::Block,
         Sensitivity::S2,
         0,
         4,
@@ -119,7 +119,7 @@ fn hyphen_variants_and_fullwidth_tails_do_not_break_email_or_env_detection() {
     assert_one(
         ".env\u{FF58}",
         FindingKind::CredentialPath,
-        InspectAction::Redact,
+        InspectAction::Block,
         Sensitivity::S2,
         0,
         4,
