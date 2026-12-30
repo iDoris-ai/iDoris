@@ -22,7 +22,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use idoris_upstream::engine::{MANAGED_DIAL, SystemInspector};
+use idoris_upstream::engine::{MANAGED_DIAL, ProcessInspector, SystemInspector};
 
 /// A real process that listens on `<host>:<port or ephemeral>` (IPv4, IPv6, or IPv6 with `IPV6_V6ONLY` set either way) and, when told on
 /// its standard input, closes the listening socket **without exiting** (what a misbehaving engine does), or shuts it down for reading while
@@ -172,7 +172,7 @@ fn counting_inspector(dir: &Path, native: bool) -> (Arc<SystemInspector>, PathBu
 }
 
 async fn guard_for(
-    inspector: Arc<SystemInspector>,
+    inspector: Arc<dyn ProcessInspector>,
     pid: u32,
     dial: std::net::SocketAddr,
 ) -> idoris_upstream::engine::OwnedListenerGuard {
@@ -446,10 +446,15 @@ mod native {
 /// The fallback contract, which every Unix runs with when it has no native watch (the native probe switched off stands in for it): the
 /// expensive question per request, a short reuse window for the answer **yes** only, one check in flight at a time.
 mod fallback {
+    use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use idoris_upstream::engine::{FALLBACK_TTL, ProcessInspector};
+    use async_trait::async_trait;
+    use idoris_upstream::engine::{
+        ExecutableIdentity, FALLBACK_TTL, InspectError, ListenerWatch, ListeningSocket, PidState,
+        ProcessInspector,
+    };
     use idoris_upstream::omlx::key::{EndpointGuard, Verification};
 
     use super::{Engine, SystemInspector, counting_inspector, guard_for, has_lsof};
@@ -460,9 +465,67 @@ mod fallback {
         })
     }
 
+    /// The real inspector with exactly one thing changed: the reuse window ([`ProcessInspector::fallback_ttl`]) is
+    /// a minute instead of [`FALLBACK_TTL`]. `SystemInspector` has no constructor for the window (it answers the
+    /// constant), and the window is counted from when the check **starts**: on a loaded machine one `lsof` can take
+    /// longer than 250 ms, and a check that outlasts the window is neither stored nor shared (fail closed), so a
+    /// test that relies on the real 250 ms depends on the machine's speed. The real value is pinned elsewhere (the
+    /// other fallback test in this module and the unit tests in `engine::inspect`); what must not depend on speed
+    /// is the burst property itself. Everything else is read from the real system, through the real tools.
+    struct WideWindow(Arc<SystemInspector>);
+
+    #[async_trait]
+    impl ProcessInspector for WideWindow {
+        fn pid_state(&self, pid: u32) -> PidState {
+            self.0.pid_state(pid)
+        }
+        async fn start_time(&self, pid: u32) -> Result<String, InspectError> {
+            self.0.start_time(pid).await
+        }
+        async fn command(&self, pid: u32) -> Result<String, InspectError> {
+            self.0.command(pid).await
+        }
+        async fn process_group(&self, pid: u32) -> Result<u32, InspectError> {
+            self.0.process_group(pid).await
+        }
+        async fn listens_on(&self, pid: u32, port: u16) -> Result<bool, InspectError> {
+            self.0.listens_on(pid, port).await
+        }
+        async fn listeners_on(&self, port: u16) -> Result<Vec<u32>, InspectError> {
+            self.0.listeners_on(port).await
+        }
+        async fn listening_sockets(&self, port: u16) -> Result<Vec<ListeningSocket>, InspectError> {
+            self.0.listening_sockets(port).await
+        }
+        async fn uid_of(&self, pid: u32) -> Result<u32, InspectError> {
+            self.0.uid_of(pid).await
+        }
+        fn watch_listener(&self, pid: u32, dial: SocketAddr) -> Option<Arc<dyn ListenerWatch>> {
+            self.0.watch_listener(pid, dial)
+        }
+        fn fallback_ttl(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+        async fn generation(&self, pid: u32) -> Result<String, InspectError> {
+            self.0.generation(pid).await
+        }
+        fn listener_generation(&self, pid: u32) -> Result<Option<String>, InspectError> {
+            self.0.listener_generation(pid)
+        }
+        fn executable_identity(
+            &self,
+            pid: u32,
+        ) -> Result<Option<ExecutableIdentity>, InspectError> {
+            self.0.executable_identity(pid)
+        }
+        async fn signing_team(&self, pid: u32) -> Result<Option<String>, InspectError> {
+            self.0.signing_team(pid).await
+        }
+    }
+
     /// The window of a yes starts when the check **starts**, so the first `exec` of a freshly written tool (slow on macOS, slower than
     /// the whole window) must not be part of what is measured: run it once, and count from there. Returns the count so far.
-    async fn warm_up(inspector: &Arc<SystemInspector>, log: &std::path::Path, port: u16) -> usize {
+    async fn warm_up(inspector: &dyn ProcessInspector, log: &std::path::Path, port: u16) -> usize {
         let _ = inspector.listening_sockets(port).await.unwrap();
         lsof_calls(log)
     }
@@ -483,7 +546,7 @@ mod fallback {
                 .is_none()
         );
         assert_eq!(inspector.fallback_ttl(), FALLBACK_TTL);
-        let warm = warm_up(&inspector, &log, engine.port).await;
+        let warm = warm_up(inspector.as_ref(), &log, engine.port).await;
         let guard = guard_for(inspector, engine.pid(), engine.dial()).await;
         for _ in 0..30 {
             assert_eq!(guard.verify().await, Verification::Verified);
@@ -500,7 +563,9 @@ mod fallback {
     }
 
     /// **H7 with the real tools.** Many requests that arrive together when the window is closed start **one** `lsof` between them, not one
-    /// each; the window opens from the moment that check started.
+    /// each; the window opens from the moment that check started. The window is widened ([`WideWindow`]) so that the burst property
+    /// itself is measured, not the machine's speed: with the real 250 ms a single slow `lsof` on a loaded machine outlasts the window
+    /// and the fail-closed path (re-ask, or `Unverifiable`) rightly fires — that behavior is pinned by the other test in this module.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn many_concurrent_requests_start_one_lsof() {
         if !has_lsof() {
@@ -508,8 +573,9 @@ mod fallback {
         }
         let engine = Engine::start("127.0.0.1");
         let dir = tempfile::tempdir().unwrap();
-        let (inspector, log) = counting_inspector(dir.path(), false);
-        let warm = warm_up(&inspector, &log, engine.port).await;
+        let (inner, log) = counting_inspector(dir.path(), false);
+        let inspector: Arc<dyn ProcessInspector> = Arc::new(WideWindow(inner));
+        let warm = warm_up(inspector.as_ref(), &log, engine.port).await;
         let guard = Arc::new(guard_for(inspector, engine.pid(), engine.dial()).await);
         let tasks: Vec<_> = (0..32)
             .map(|_| {
