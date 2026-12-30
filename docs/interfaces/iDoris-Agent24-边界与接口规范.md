@@ -1004,7 +1004,7 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的契约，iDoris v0.8.0
 
 9. **首次自动配置（PR-B）**：触发条件：组件目录里没有托管卡（在旧状态导入之后再判断）。触发时在打开组件目录、读卡之前**同步**完成：用进程内的 `setup omlx --managed` 逻辑生成托管卡，写到 `<data_dir>/components`。这一步只写文件、不连引擎：要找到并校验（含签名）oMLX 的 `omlx-cli`，正常不到 1 秒，签名首次校验约 6 秒，远低于 Agent24 的 60 秒就绪时限。失败（例如没装 oMLX）只在日志里记一行，不写任何文件，按现有组件目录继续启动。写好卡之后走正常启动：读卡、绑定端口（`/health` 返回 200）、由引擎管理器拉起引擎。`daily` 绑定 `recommend_chat` 的结果，但须该模型已安装，没安装就不绑；`deep` 留空。iDoris 不下载模型。`daily` 没有绑上时，`/health` 多一个字段 `daily_unbound_reason`（字符串）：推荐模型未安装是 `model_not_installed`，拿不到推荐是 `recommendation_unavailable`，推荐自己给出的原因原样照搬，首次配置失败时是 setup 的错误码；组件目录里已有非托管的 `omlx.yaml`、`subscription.yaml` 或伴生卡（用户自己写的，或导入来的旧卡）时，首次配置一个文件都不写、不覆盖它们，原因是 `unmanaged_cards_present`；绑上了或没有跑首次配置时这个字段不出现。引擎尚未就绪时，Agent24 按上第 4 条显示「准备中」；`daily_unbound_reason` 为 `model_not_installed` 时显示「缺模型」。
 
-   **自动绑定嵌入模型**：只认 `bge-m3-mlx-fp16`（Agent24 的向量库按它建），没装好就保持未绑定，不改绑别的嵌入模型，也不下载。每次启动在首次自动配置之后、读卡之前同步检查：组件目录里有 iDoris 托管的 oMLX 卡（刚写好的或以前就有的）、没有任何卡绑定 `embed`、`omlx-embed.yaml` 不存在、模型已装好（下载到一半的不算）时，新增伴生卡 `omlx-embed.yaml`（§2.3，endpoint 与主卡相同）并绑定 `embed`；只新增这一个文件，主卡与其他文件不变。没有托管卡的目录不动。与 `daily` 绑没绑上互不影响；写不成只记一行日志，照常启动。模型是后来才装好的，下次启动时绑上。绑定结果看 `GET /admin/api/v1/roles` 里 `embed` 的 `bound_model`：绑了是模型 id，没绑是 `null`。
+   **自动绑定嵌入模型**：只认 `bge-m3-mlx-fp16`（Agent24 的向量库按它建），没装好就保持未绑定，不改绑别的嵌入模型，也不下载。每次启动在首次自动配置之后、读卡之前同步检查：组件目录里有 iDoris 托管的 oMLX 卡（刚写好的或以前就有的）、没有任何卡绑定 `embed`、`omlx-embed.yaml` 不存在、模型已装好（下载到一半的不算）时，新增伴生卡 `omlx-embed.yaml`（§2.3，endpoint 与主卡相同）并绑定 `embed`；只新增这一个文件，主卡与其他文件不变。没有托管卡的目录不动。与 `daily` 绑没绑上互不影响；写不成只记一行日志，照常启动；组件目录正被别的 `idoris setup` 锁着时不等待，这次跳过。模型是后来才装好的，下次启动时绑上。绑定结果看 `GET /admin/api/v1/roles` 里 `embed` 的 `bound_model`：绑了是模型 id，没绑是 `null`。
 
 ### 2.15 数据保护（修订 1.11，随下一次发版生效）
 

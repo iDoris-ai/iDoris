@@ -21,12 +21,11 @@ use idoris_upstream::omlx::engine::{OMLX_TEAM_ID, OmlxRecipe};
 use serde_json::Value;
 
 use crate::cli::{ManagedOptions, SetupOptions, SetupTarget};
-use crate::roles::is_managed_omlx;
 #[cfg(unix)]
 use crate::setup_engine::recipe_backed;
 use crate::setup_engine::{
-    Accept, CommitHook, FindFailure, FoundExecutable, MANAGED_PORT_RANGE, Probed, Reply,
-    SetupEngine, get_json, probe_client, run_setup, write_added,
+    Accept, CommitHook, DirLock, FindFailure, FoundExecutable, MANAGED_PORT_RANGE, Probed, Reply,
+    SetupEngine, get_json, probe_client, run_setup, try_lock_out_dir, write_added_locked,
 };
 pub use crate::setup_engine::{SetupError, read_api_key};
 
@@ -484,12 +483,24 @@ pub const EMBED_MODEL: &str = "bge-m3-mlx-fp16";
 
 /// 常驻服务每次启动、首次自动配置之后调用：给托管 oMLX 主卡补上 `embed` 的伴生卡，绑定 [`EMBED_MODEL`]。
 ///
-/// 只在组件目录里有 iDoris 托管的 oMLX 卡、没有任何卡绑定 `embed`、伴生卡文件不存在、模型已装好时才写，
-/// 而且只新增伴生卡这一个文件（[`write_added`]：目录锁、整体校验、不覆盖已有文件）；endpoint 取现有主卡的。
+/// 只在组件目录里有 iDoris 托管的 oMLX 卡（挑法与启动时的 `plan_upstreams` 相同）、没有任何卡绑定 `embed`、
+/// 伴生卡文件不存在、模型已装好时才写，而且只新增伴生卡这一个文件；endpoint 取现有主卡的。
+/// 判断和写入在同一把目录锁里；锁正被别的 `idoris setup` 拿着就不等，这次跳过，下次启动再补。
 /// 不下载模型，不连引擎。返回一行启动日志；没有什么要做就是 `None`。失败也只有日志，不影响启动。
 pub fn bind_embed_if_absent(engine: &OmlxSetup, components_dir: &Path) -> Option<String> {
+    if !components_dir.is_dir() {
+        return None;
+    }
+    let Some(lock) = try_lock_out_dir(components_dir) else {
+        return Some("组件目录正被占用，这次不检查 embed 的自动绑定，下次启动再试".to_string());
+    };
     let cards = crate::components::load_components(components_dir, false).ok()?;
-    let main = cards.iter().find(|card| is_managed_omlx(card))?;
+    let main_id = crate::readiness::plan_upstreams(&cards)
+        .ok()?
+        .into_iter()
+        .find(|plan| plan.identity.managed && plan.identity.engine_kind == "omlx")?
+        .id;
+    let main = cards.iter().find(|card| card.provider.id == main_id)?;
     let bound = cards.iter().any(|card| {
         crate::dispatch::role_models(card).is_ok_and(|models| models.contains_key(EMBED_ROLE))
     });
@@ -504,19 +515,22 @@ pub fn bind_embed_if_absent(engine: &OmlxSetup, components_dir: &Path) -> Option
     {
         return None;
     }
-    Some(match write_embed_companion(engine, components_dir, main) {
-        Ok(()) => format!("已自动绑定 embed：{EMBED_MODEL}（新增 {EMBED_COMPANION_FILE}）"),
-        Err(error) => format!(
-            "自动绑定 embed 没有写成（{}）：{}；按现有组件目录继续启动",
-            error.code, error.message
-        ),
-    })
+    Some(
+        match write_embed_companion(engine, components_dir, main, &lock) {
+            Ok(()) => format!("已自动绑定 embed：{EMBED_MODEL}（新增 {EMBED_COMPANION_FILE}）"),
+            Err(error) => format!(
+                "自动绑定 embed 没有写成（{}）：{}；按现有组件目录继续启动",
+                error.code, error.message
+            ),
+        },
+    )
 }
 
 fn write_embed_companion(
     engine: &OmlxSetup,
     components_dir: &Path,
     main: &ComponentCard,
+    lock: &DirLock,
 ) -> Result<(), SetupError> {
     let bindings = [(EMBED_ROLE.to_string(), EMBED_MODEL.to_string())];
     let Some((file, card)) = engine.companion_card(main, &bindings)? else {
@@ -524,7 +538,7 @@ fn write_embed_companion(
     };
     let yaml = serde_yaml::to_string(&card)
         .map_err(|e| SetupError::new("validation_failed", format!("生成组件卡失败：{e}")))?;
-    write_added(components_dir, false, &file, &yaml, &card).map(|_| ())
+    write_added_locked(components_dir, false, &file, &yaml, &card, None, lock).map(|_| ())
 }
 
 /// 目录里已有托管 setup 会替换的同名文件，首次配置没有写（`/health.daily_unbound_reason`）。
@@ -587,7 +601,10 @@ fn directory_has_managed_omlx(dir: &Path) -> bool {
     let Ok(cards) = crate::components::load_components(dir, false) else {
         return false;
     };
-    cards.iter().any(is_managed_omlx)
+    cards.iter().any(|card| {
+        crate::engine_kind::engine_identity(card)
+            .is_ok_and(|identity| identity.managed && identity.engine_kind == "omlx")
+    })
 }
 
 pub const KEY_ENV: &str = idoris_upstream::omlx::OMLX_API_KEY_ENV;

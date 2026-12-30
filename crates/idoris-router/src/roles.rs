@@ -69,7 +69,7 @@ impl std::fmt::Debug for RoleBindings {
 }
 
 /// 带 `idoris_managed` 的 oMLX 卡（引擎种类解析失败的卡在启动时就被拒了，这里只是不认它）。
-pub(crate) fn is_managed_omlx(card: &ComponentCard) -> bool {
+fn is_managed_omlx(card: &ComponentCard) -> bool {
     crate::engine_kind::engine_identity(card)
         .is_ok_and(|identity| identity.managed && identity.engine_kind == "omlx")
 }

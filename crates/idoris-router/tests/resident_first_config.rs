@@ -471,6 +471,45 @@ async fn an_existing_embed_binding_a_companion_file_or_an_unmanaged_card_is_left
     }
 }
 
+/// 目录锁正被别的 setup 拿着：不等，这次跳过；锁放掉之后下一次启动就补上。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_directory_lock_skips_the_binding_instead_of_waiting() {
+    let rig = Rig::new();
+    start_up(&rig).await;
+    rig.install(EMBED_MODEL);
+    let before = files(&rig.components());
+    let lock = idoris_router::setup_engine::lock_out_dir(&rig.components()).unwrap();
+    let log = bind_embed_if_absent(&rig.setup(), &rig.components()).unwrap();
+    assert!(log.contains("正被占用"), "{log}");
+    assert_eq!(files(&rig.components()), before);
+    drop(lock);
+    assert!(bind_embed_if_absent(&rig.setup(), &rig.components()).is_some());
+    assert!(rig.components().join("omlx-embed.yaml").exists());
+}
+
+/// 带着托管声明、但不是 loopback 的卡不归引擎管理器管：endpoint 仍取真正托管的那张。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_companion_follows_the_card_the_engine_manager_actually_manages() {
+    let rig = Rig::new();
+    start_up(&rig).await;
+    rig.install(EMBED_MODEL);
+    let mut lan = rig.card();
+    lan["provider"]["id"] = "a-lan".into();
+    lan["provider"]["locality"] = "lan".into();
+    lan["endpoint"] = "http://127.0.0.1:1".into();
+    std::fs::write(
+        rig.components().join("a-lan.yaml"),
+        serde_yaml::to_string(&lan).unwrap(),
+    )
+    .unwrap();
+    let log = bind_embed_if_absent(&rig.setup(), &rig.components()).unwrap();
+    let companion: Value = serde_yaml::from_str(
+        &std::fs::read_to_string(rig.components().join("omlx-embed.yaml")).expect(&log),
+    )
+    .unwrap();
+    assert_eq!(companion["endpoint"], rig.card()["endpoint"]);
+}
+
 /// 写不成只有一行日志，目录原样。这里用一张指向目录之外的符号链接卡：加载器读得了，`write_added` 的整体核对拒绝。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_write_is_only_a_log_line_and_changes_nothing() {
