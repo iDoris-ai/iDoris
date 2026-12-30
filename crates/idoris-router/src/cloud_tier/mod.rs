@@ -403,6 +403,7 @@ impl CloudTier {
             &[false],
             scope.completion_tokens,
             scope.content_tightened,
+            None,
         )
         .map_err(|_| Denial::PipelineRefused)
     }
@@ -734,6 +735,7 @@ pub(crate) struct FallbackScope<'a> {
     dev_no_key: bool,
     dispatched: Option<&'a DispatchedEventContext>,
     completed: Option<&'a CompletedEventContext>,
+    egress: Option<&'a crate::egress::Egress>,
 }
 
 /// [`FallbackScope::new`] 的输入。
@@ -753,6 +755,8 @@ pub(crate) struct ScopeInputs<'a> {
     pub dev_no_key: bool,
     pub dispatched: Option<&'a DispatchedEventContext>,
     pub completed: Option<&'a CompletedEventContext>,
+    /// 写过策略的 `any` 请求：没有准许云端档时 `pinned_local_by_content` 已经是真；这里只用来记下正文发出去了。
+    pub egress: Option<&'a crate::egress::Egress>,
 }
 
 impl<'a> FallbackScope<'a> {
@@ -775,6 +779,7 @@ impl<'a> FallbackScope<'a> {
             dev_no_key: inputs.dev_no_key,
             dispatched: inputs.dispatched,
             completed: inputs.completed,
+            egress: inputs.egress,
         })
     }
 
@@ -883,6 +888,7 @@ pub(crate) async fn fallback(
     // 熔断开关本身（共享的原子变量）交给 `send`，不是借来的闭包：请求体在 hyper 的后台连接任务里被 poll，
     // 它要在**交付字节的那一刻**自己再读一次熔断；取消和交付又在同一个原子变量上竞争，谁赢谁说了算（见 `forward::send`）。
     let kill_switch = scope.kill_switch_handle();
+    let before = scope.egress.map(|egress| egress.sending(&tier.card));
     let result = forward::send(
         &tier.http,
         &tier.config,
@@ -939,6 +945,9 @@ pub(crate) async fn fallback(
         // cancelled（没有答复、没有云端 id、没有金额）；事件流补一个失败的 completed。调用方拿到本机原来的失败响应，
         // 一个字节都不改，连 X-iDoris-Cloud-Attempt 都没有——那个头的意思是「数据可能已经离开本机」，这里没有。
         Err(forward::CloudFailure::Withheld) => {
+            if let (Some(egress), Some(before)) = (scope.egress, before) {
+                egress.not_sent(before);
+            }
             let withheld = OwnedFinish {
                 outcome: CallOutcome::Cancelled,
                 finished_at_ms: tier.now_ms(),

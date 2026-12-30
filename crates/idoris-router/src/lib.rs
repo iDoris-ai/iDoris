@@ -114,6 +114,7 @@ mod warmup;
 #[cfg(test)]
 mod warmup_tests;
 
+pub mod egress;
 mod event_identifier;
 mod feedback;
 mod inspect;
@@ -331,6 +332,10 @@ pub struct AppState {
     /// opened (library tests only; startup always installs it). The admin API
     /// then answers 503, never "unconfigured".
     pub privacy_store: Option<Arc<idoris_tenancy::privacy::PrivacyStore>>,
+    /// L1 semantic scan for tenants with a privacy policy. `None` (always, at
+    /// startup, until an implementation exists) keeps every request that needs
+    /// an external model on this machine: `semantic_check_unavailable`.
+    pub semantic_scanner: Option<Arc<dyn egress::SemanticScanner>>,
     /// Best-effort audit persistence failures. Audit must not alter the HTTP
     /// result already produced by routing/backend execution.
     pub audit_failures: Arc<AtomicU64>,
@@ -421,6 +426,10 @@ impl std::fmt::Debug for AppState {
                 &self.privacy_store.as_ref().map(|_| "configured"),
             )
             .field(
+                "semantic_scanner",
+                &self.semantic_scanner.as_ref().map(|_| "configured"),
+            )
+            .field(
                 "virtual_key_authenticator",
                 &self
                     .virtual_key_authenticator
@@ -488,6 +497,7 @@ impl Default for AppState {
             remote_kill_switch: Arc::new(AtomicBool::new(false)),
             event_log: None,
             privacy_store: None,
+            semantic_scanner: None,
             audit_failures: Arc::new(AtomicU64::new(0)),
             models_health: Arc::new(health::HealthTracker::default()),
             capabilities: None,
@@ -919,9 +929,6 @@ async fn embeddings(
     // Caller headers may further constrain routing elsewhere, but they cannot
     // turn an embeddings request into a chat/rerank dispatch.
     parsed.task.capabilities = Some(vec![Capability::Embedding]);
-    let request_id = headers
-        .get(HEADER_REQUEST_ID)
-        .and_then(|value| value.to_str().ok());
     if let Err(response) = enforce_protocol_key_scope(
         &state,
         &headers,
@@ -943,13 +950,53 @@ async fn embeddings(
         Ok(events) => events,
         Err(response) => return response,
     };
-    let inspection = protocol_inspection(
+    let egress::Admitted {
+        body: value,
+        inspection,
+        mut egress,
+    } = egress::admit(
         &state,
-        &value,
+        &headers,
+        &mut parsed,
+        &record_id,
+        egress::Wire::OpenAi,
+        value,
         body.len(),
-        parsed.task.privacy.unwrap_or(PrivacyClass::LocalOnly),
     )
     .await;
+    let response = embeddings_admitted(
+        &state,
+        &headers,
+        remote_identity
+            .as_ref()
+            .map(|identity| identity.0.key_id.as_str()),
+        &record_id,
+        parsed,
+        value,
+        inspection,
+        egress.as_mut(),
+        events,
+    )
+    .await;
+    egress::finish(egress, response).await
+}
+
+/// The rest of [`embeddings`]: sees only the body [`egress::admit`] let through.
+#[allow(clippy::too_many_arguments)]
+async fn embeddings_admitted(
+    state: &AppState,
+    headers: &HeaderMap,
+    key_id: Option<&str>,
+    record_id: &str,
+    mut parsed: ParsedProfile,
+    mut value: serde_json::Value,
+    inspection: inspect::Inspection,
+    mut egress: Option<&mut egress::Egress>,
+    events: Option<protocol_events::ProtocolEvents>,
+) -> Response {
+    let request_id = headers
+        .get(HEADER_REQUEST_ID)
+        .and_then(|value| value.to_str().ok());
     if let Some(events) = &events
         && events.inspected(&inspection).await.is_err()
     {
@@ -962,13 +1009,28 @@ async fn embeddings(
         return event_log_unavailable_response();
     }
 
+    let exit = egress::Exit {
+        path: "/v1/embeddings",
+        request_id,
+        resident_only: true,
+        settles_paid: false,
+        completion_tokens: budget::RESERVED_COMPLETION_TOKENS,
+    };
+    if let Some(egress) = egress.as_deref_mut() {
+        egress.settle_named(state, &mut parsed, &mut value, &exit);
+    }
+    let egress = egress.as_deref();
+
     let policy = dispatch::policy_cards(&state.role_bound_cards(), &state.routing_policy, &parsed);
     let route = policy.route;
-    let cards = policy
+    let mut cards = policy
         .cards
         .into_iter()
         .filter(dispatch::is_resident_http_service)
         .collect::<Vec<_>>();
+    if let Some(egress) = egress {
+        egress.retain_candidates(&mut cards, &exit);
+    }
     let mut blocked = state.proxy.blocked_cards(&cards);
     state.proxy.unmask_idempotent_bindings(
         &cards,
@@ -977,14 +1039,16 @@ async fn embeddings(
         request_id,
         "/v1/embeddings",
     );
-    let selection = dispatch::select_with_gate_fallback(
+    let selection = dispatch::select_with_gate_fallback_and_completion(
         &cards,
         &parsed,
         "",
         None,
         &Default::default(),
         &blocked,
+        exit.completion_tokens,
         inspection.tightened && !inspection.killed,
+        egress.and_then(egress::Egress::external_route),
     );
     let reason = match &selection {
         Ok(_) => None,
@@ -1010,7 +1074,7 @@ async fn embeddings(
     // 每一次重试（`generation::scoped`：`outbound` 读它）。请求通过状态门后可以停在事件日志的写入、连接失败后的退避里，那时
     // restart 若完成了，下一次发送就会拿到新引擎的 key、把旧请求的正文发给新进程；绑定之后它被拒绝，不发。
     let admitted = models::admission_generation(&selected.card);
-    if let Some(response) = managed_unavailable_response(&state, &selected) {
+    if let Some(response) = managed_unavailable_response(state, &selected) {
         return response;
     }
 
@@ -1032,13 +1096,8 @@ async fn embeddings(
     }
     // Recorded under the real virtual key (from the authenticated identity the middleware attached)
     // and the model forwarded upstream (S1).
-    let budget_identity = budget::BudgetIdentity::for_request(
-        remote_identity
-            .as_ref()
-            .map(|identity| identity.0.key_id.as_str()),
-        &value,
-        &selected.card.provider.id,
-    );
+    let budget_identity =
+        budget::BudgetIdentity::for_request(key_id, &value, &selected.card.provider.id);
     let _reservation = match dispatch::ReservationGuard::reserve(
         state.budget_ledger.as_deref(),
         parsed.tenant_id.as_deref(),
@@ -1065,7 +1124,7 @@ async fn embeddings(
             .get(HEADER_REQUEST_ID)
             .and_then(|value| value.to_str().ok()),
         tenant_id: parsed.tenant_id.as_deref(),
-        record_id: &record_id,
+        record_id,
         provider_id: selected.card.provider.id.as_str(),
         served_locality: selected.served_locality,
         privacy: parsed.task.privacy.unwrap_or(PrivacyClass::LocalOnly),
@@ -1090,6 +1149,9 @@ async fn embeddings(
                         events.dispatched(selected_ref).await?;
                         dispatched.store(true, Ordering::Release);
                     }
+                    if let Some(egress) = egress {
+                        egress.sending(&selected_ref.card);
+                    }
                     Ok::<(), ()>(())
                 },
                 |outcome| async move {
@@ -1108,6 +1170,11 @@ async fn embeddings(
         Ok(outcome) => outcome,
         Err(()) => return event_log_unavailable_response(),
     };
+    if outcome.execution == proxy::ExecutionDisposition::Replay
+        && let Some(egress) = egress
+    {
+        egress.sending(&selected.card);
+    }
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = (status, outcome.body).into_response();
     let content_type = outcome
@@ -1176,9 +1243,6 @@ async fn rerank(
         Err(error) => return error.into_response(),
     };
     parsed.task.capabilities = Some(vec![Capability::Rerank]);
-    let request_id = headers
-        .get(HEADER_REQUEST_ID)
-        .and_then(|value| value.to_str().ok());
     if let Err(response) = enforce_protocol_key_scope(
         &state,
         &headers,
@@ -1200,13 +1264,53 @@ async fn rerank(
         Ok(events) => events,
         Err(response) => return response,
     };
-    let inspection = protocol_inspection(
+    let egress::Admitted {
+        body: value,
+        inspection,
+        mut egress,
+    } = egress::admit(
         &state,
-        &value,
+        &headers,
+        &mut parsed,
+        &record_id,
+        egress::Wire::OpenAi,
+        value,
         body.len(),
-        parsed.task.privacy.unwrap_or(PrivacyClass::LocalOnly),
     )
     .await;
+    let response = rerank_admitted(
+        &state,
+        &headers,
+        remote_identity
+            .as_ref()
+            .map(|identity| identity.0.key_id.as_str()),
+        &record_id,
+        parsed,
+        value,
+        inspection,
+        egress.as_mut(),
+        events,
+    )
+    .await;
+    egress::finish(egress, response).await
+}
+
+/// The rest of [`rerank`]: sees only the body [`egress::admit`] let through.
+#[allow(clippy::too_many_arguments)]
+async fn rerank_admitted(
+    state: &AppState,
+    headers: &HeaderMap,
+    key_id: Option<&str>,
+    record_id: &str,
+    mut parsed: ParsedProfile,
+    mut value: serde_json::Value,
+    inspection: inspect::Inspection,
+    mut egress: Option<&mut egress::Egress>,
+    events: Option<protocol_events::ProtocolEvents>,
+) -> Response {
+    let request_id = headers
+        .get(HEADER_REQUEST_ID)
+        .and_then(|value| value.to_str().ok());
     if let Some(events) = &events
         && events.inspected(&inspection).await.is_err()
     {
@@ -1219,13 +1323,28 @@ async fn rerank(
         return event_log_unavailable_response();
     }
 
+    let exit = egress::Exit {
+        path: "/v1/rerank",
+        request_id,
+        resident_only: true,
+        settles_paid: false,
+        completion_tokens: budget::RESERVED_COMPLETION_TOKENS,
+    };
+    if let Some(egress) = egress.as_deref_mut() {
+        egress.settle_named(state, &mut parsed, &mut value, &exit);
+    }
+    let egress = egress.as_deref();
+
     let policy = dispatch::policy_cards(&state.role_bound_cards(), &state.routing_policy, &parsed);
     let route = policy.route;
-    let cards = policy
+    let mut cards = policy
         .cards
         .into_iter()
         .filter(dispatch::is_resident_http_service)
         .collect::<Vec<_>>();
+    if let Some(egress) = egress {
+        egress.retain_candidates(&mut cards, &exit);
+    }
     let mut blocked = state.proxy.blocked_cards(&cards);
     state.proxy.unmask_idempotent_bindings(
         &cards,
@@ -1234,14 +1353,16 @@ async fn rerank(
         request_id,
         "/v1/rerank",
     );
-    let selection = dispatch::select_with_gate_fallback(
+    let selection = dispatch::select_with_gate_fallback_and_completion(
         &cards,
         &parsed,
         "",
         None,
         &Default::default(),
         &blocked,
+        exit.completion_tokens,
         inspection.tightened && !inspection.killed,
+        egress.and_then(egress::Egress::external_route),
     );
     let reason = match &selection {
         Ok(_) => None,
@@ -1267,7 +1388,7 @@ async fn rerank(
     // 每一次重试（`generation::scoped`：`outbound` 读它）。请求通过状态门后可以停在事件日志的写入、连接失败后的退避里，那时
     // restart 若完成了，下一次发送就会拿到新引擎的 key、把旧请求的正文发给新进程；绑定之后它被拒绝，不发。
     let admitted = models::admission_generation(&selected.card);
-    if let Some(response) = managed_unavailable_response(&state, &selected) {
+    if let Some(response) = managed_unavailable_response(state, &selected) {
         return response;
     }
 
@@ -1286,13 +1407,8 @@ async fn rerank(
     }
     // Recorded under the real virtual key (from the authenticated identity the middleware attached)
     // and the model forwarded upstream (S1).
-    let budget_identity = budget::BudgetIdentity::for_request(
-        remote_identity
-            .as_ref()
-            .map(|identity| identity.0.key_id.as_str()),
-        &value,
-        &selected.card.provider.id,
-    );
+    let budget_identity =
+        budget::BudgetIdentity::for_request(key_id, &value, &selected.card.provider.id);
     let _reservation = match dispatch::ReservationGuard::reserve(
         state.budget_ledger.as_deref(),
         parsed.tenant_id.as_deref(),
@@ -1319,7 +1435,7 @@ async fn rerank(
             .get(HEADER_REQUEST_ID)
             .and_then(|value| value.to_str().ok()),
         tenant_id: parsed.tenant_id.as_deref(),
-        record_id: &record_id,
+        record_id,
         provider_id: selected.card.provider.id.as_str(),
         served_locality: selected.served_locality,
         privacy: parsed.task.privacy.unwrap_or(PrivacyClass::LocalOnly),
@@ -1344,6 +1460,9 @@ async fn rerank(
                         events.dispatched(selected_ref).await?;
                         dispatched.store(true, Ordering::Release);
                     }
+                    if let Some(egress) = egress {
+                        egress.sending(&selected_ref.card);
+                    }
                     Ok::<(), ()>(())
                 },
                 |outcome| async move {
@@ -1362,6 +1481,11 @@ async fn rerank(
         Ok(outcome) => outcome,
         Err(()) => return event_log_unavailable_response(),
     };
+    if outcome.execution == proxy::ExecutionDisposition::Replay
+        && let Some(egress) = egress
+    {
+        egress.sending(&selected.card);
+    }
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = (status, outcome.body).into_response();
     let content_type = outcome
@@ -1443,9 +1567,6 @@ async fn messages(
         Ok(parsed) => parsed,
         Err(error) => return error.into_response(),
     };
-    let request_id = headers
-        .get(HEADER_REQUEST_ID)
-        .and_then(|value| value.to_str().ok());
     parsed.task.capabilities = Some(vec![Capability::Chat]);
     if let Err(response) = enforce_protocol_key_scope(
         &state,
@@ -1468,13 +1589,55 @@ async fn messages(
         Ok(events) => events,
         Err(response) => return response,
     };
-    let inspection = protocol_inspection(
+    let egress::Admitted {
+        body: value,
+        inspection,
+        mut egress,
+    } = egress::admit(
         &state,
-        &value,
+        &headers,
+        &mut parsed,
+        &record_id,
+        egress::Wire::Anthropic,
+        value,
         body.len(),
-        parsed.task.privacy.unwrap_or(PrivacyClass::LocalOnly),
     )
     .await;
+    let response = messages_admitted(
+        &state,
+        &headers,
+        remote_identity
+            .as_ref()
+            .map(|identity| identity.0.key_id.as_str()),
+        &record_id,
+        parsed,
+        value,
+        stream_requested,
+        inspection,
+        egress.as_mut(),
+        events,
+    )
+    .await;
+    egress::finish(egress, response).await
+}
+
+/// The rest of [`messages`]: sees only the body [`egress::admit`] let through.
+#[allow(clippy::too_many_arguments)]
+async fn messages_admitted(
+    state: &AppState,
+    headers: &HeaderMap,
+    key_id: Option<&str>,
+    record_id: &str,
+    mut parsed: ParsedProfile,
+    mut value: serde_json::Value,
+    stream_requested: bool,
+    inspection: inspect::Inspection,
+    mut egress: Option<&mut egress::Egress>,
+    events: Option<protocol_events::ProtocolEvents>,
+) -> Response {
+    let request_id = headers
+        .get(HEADER_REQUEST_ID)
+        .and_then(|value| value.to_str().ok());
     if let Some(events) = &events
         && events.inspected(&inspection).await.is_err()
     {
@@ -1487,13 +1650,28 @@ async fn messages(
         return event_log_unavailable_response();
     }
 
+    let exit = egress::Exit {
+        path: "/v1/messages",
+        request_id,
+        resident_only: true,
+        settles_paid: false,
+        completion_tokens: budget::RESERVED_COMPLETION_TOKENS,
+    };
+    if let Some(egress) = egress.as_deref_mut() {
+        egress.settle_named(state, &mut parsed, &mut value, &exit);
+    }
+    let egress = egress.as_deref();
+
     let policy = dispatch::policy_cards(&state.role_bound_cards(), &state.routing_policy, &parsed);
     let route = policy.route;
-    let cards = policy
+    let mut cards = policy
         .cards
         .into_iter()
         .filter(dispatch::is_resident_http_service)
         .collect::<Vec<_>>();
+    if let Some(egress) = egress {
+        egress.retain_candidates(&mut cards, &exit);
+    }
     let mut blocked = state.proxy.blocked_cards(&cards);
     state.proxy.unmask_idempotent_bindings(
         &cards,
@@ -1502,14 +1680,16 @@ async fn messages(
         request_id,
         "/v1/messages",
     );
-    let selection = dispatch::select_with_gate_fallback(
+    let selection = dispatch::select_with_gate_fallback_and_completion(
         &cards,
         &parsed,
         "",
         None,
         &Default::default(),
         &blocked,
+        exit.completion_tokens,
         inspection.tightened && !inspection.killed,
+        egress.and_then(egress::Egress::external_route),
     );
     let reason = match &selection {
         Ok(_) => None,
@@ -1535,7 +1715,7 @@ async fn messages(
     // 每一次重试（`generation::scoped`：`outbound` 读它）。请求通过状态门后可以停在事件日志的写入、连接失败后的退避里，那时
     // restart 若完成了，下一次发送就会拿到新引擎的 key、把旧请求的正文发给新进程；绑定之后它被拒绝，不发。
     let admitted = models::admission_generation(&selected.card);
-    if let Some(response) = managed_unavailable_response(&state, &selected) {
+    if let Some(response) = managed_unavailable_response(state, &selected) {
         return response;
     }
 
@@ -1554,13 +1734,8 @@ async fn messages(
     }
     // Recorded under the real virtual key (from the authenticated identity the middleware attached)
     // and the model forwarded upstream (S1).
-    let budget_identity = budget::BudgetIdentity::for_request(
-        remote_identity
-            .as_ref()
-            .map(|identity| identity.0.key_id.as_str()),
-        &value,
-        &selected.card.provider.id,
-    );
+    let budget_identity =
+        budget::BudgetIdentity::for_request(key_id, &value, &selected.card.provider.id);
     let _reservation = match dispatch::ReservationGuard::reserve(
         state.budget_ledger.as_deref(),
         parsed.tenant_id.as_deref(),
@@ -1585,7 +1760,7 @@ async fn messages(
     if stream_requested {
         return idoris_backend::generation::scoped(
             admitted,
-            messages_stream(&state, &selected, &value, events.as_ref()),
+            messages_stream(state, &selected, &value, events.as_ref(), egress),
         )
         .await;
     }
@@ -1594,7 +1769,7 @@ async fn messages(
             .get(HEADER_REQUEST_ID)
             .and_then(|value| value.to_str().ok()),
         tenant_id: parsed.tenant_id.as_deref(),
-        record_id: &record_id,
+        record_id,
         provider_id: selected.card.provider.id.as_str(),
         served_locality: selected.served_locality,
         privacy: parsed.task.privacy.unwrap_or(PrivacyClass::LocalOnly),
@@ -1619,6 +1794,9 @@ async fn messages(
                         events.dispatched(selected_ref).await?;
                         dispatched.store(true, Ordering::Release);
                     }
+                    if let Some(egress) = egress {
+                        egress.sending(&selected_ref.card);
+                    }
                     Ok::<(), ()>(())
                 },
                 |outcome| async move {
@@ -1637,6 +1815,11 @@ async fn messages(
         Ok(outcome) => outcome,
         Err(()) => return event_log_unavailable_response(),
     };
+    if outcome.execution == proxy::ExecutionDisposition::Replay
+        && let Some(egress) = egress
+    {
+        egress.sending(&selected.card);
+    }
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = (status, outcome.body).into_response();
     let content_type = outcome
@@ -1680,6 +1863,7 @@ async fn messages_stream(
     selected: &Selected,
     body_value: &serde_json::Value,
     events: Option<&protocol_events::ProtocolEvents>,
+    egress: Option<&egress::Egress>,
 ) -> Response {
     let outcome = state
         .proxy
@@ -1691,6 +1875,9 @@ async fn messages_stream(
             || async {
                 if let Some(events) = events {
                     events.dispatched(selected).await?;
+                }
+                if let Some(egress) = egress {
+                    egress.sending(&selected.card);
                 }
                 Ok::<(), ()>(())
             },
@@ -2937,18 +3124,75 @@ async fn chat_completions(
     // INSPECTED: after the key scope admitted the declared privacy, before
     // profiling, routing policy, or a remote intent detector can see `any`.
     let mut parsed = parsed;
-    let inspection = inspect::inspect_body_on_request_path(
-        &value,
+    let egress::Admitted {
+        body: value,
+        inspection,
+        mut egress,
+    } = egress::admit(
+        &state,
+        &headers,
+        &mut parsed,
+        &record_id,
+        egress::Wire::OpenAi,
+        value,
         body.len(),
-        parsed.task.privacy.unwrap_or(PrivacyClass::LocalOnly),
-        state.remote_kill_switch.load(Ordering::SeqCst),
     )
     .await;
+    let response = chat_admitted(
+        &state,
+        &headers,
+        &record_id,
+        &lifecycle,
+        ChatCaller {
+            dev_no_key: dev_no_key_request,
+            budget_key_id,
+            completion_reservation,
+            events: event_context,
+            correlation,
+        },
+        parsed,
+        value,
+        inspection,
+        egress.as_mut(),
+    )
+    .await;
+    egress::finish(egress, response).await
+}
+
+/// What [`chat_completions`] settled about the caller before inspecting the body.
+struct ChatCaller {
+    dev_no_key: bool,
+    budget_key_id: Option<String>,
+    completion_reservation: u64,
+    events: Option<(Arc<idoris_tenancy::event_log::EventLogStore>, String)>,
+    correlation: correlation::RequestCorrelation,
+}
+
+/// The rest of [`chat_completions`]: sees only the body [`egress::admit`] let through.
+#[allow(clippy::too_many_arguments)]
+async fn chat_admitted(
+    state: &AppState,
+    headers: &HeaderMap,
+    record_id: &str,
+    lifecycle: &connection::RequestLifecycle,
+    caller: ChatCaller,
+    mut parsed: ParsedProfile,
+    mut value: serde_json::Value,
+    inspection: inspect::Inspection,
+    mut egress: Option<&mut egress::Egress>,
+) -> Response {
+    let ChatCaller {
+        dev_no_key: dev_no_key_request,
+        budget_key_id,
+        completion_reservation,
+        events: event_context,
+        correlation,
+    } = caller;
     if let Some((event_log, tenant_id)) = event_context.as_ref()
         && inspect::append_inspected(
             event_log.clone(),
             tenant_id.clone(),
-            record_id.clone(),
+            record_id.to_string(),
             &correlation,
             &inspection,
         )
@@ -2958,15 +3202,15 @@ async fn chat_completions(
         return event_log_unavailable_response();
     }
     parsed.task.privacy = Some(inspection.effective);
-    let affinity_key = session_affinity_key(&headers);
+    let affinity_key = session_affinity_key(headers);
 
-    let messages = extract_messages(object);
-    let parsed = intent::resolve_profile(parsed, &messages).await;
+    let messages = value.as_object().map(extract_messages).unwrap_or_default();
+    let mut parsed = intent::resolve_profile(parsed, &messages).await;
     if let Some((event_log, tenant_id)) = event_context.as_ref()
         && append_profiled(
             event_log.clone(),
             tenant_id.clone(),
-            record_id.clone(),
+            record_id.to_string(),
             &correlation,
             &parsed,
         )
@@ -2981,7 +3225,7 @@ async fn chat_completions(
             .map(|(event_log, tenant_id)| BudgetReservedEventContext {
                 event_log: event_log.clone(),
                 tenant_id: tenant_id.clone(),
-                record_id: record_id.clone(),
+                record_id: record_id.to_string(),
                 correlation: correlation.clone(),
             });
     let dispatched_event_context =
@@ -2990,7 +3234,7 @@ async fn chat_completions(
             .map(|(event_log, tenant_id)| DispatchedEventContext {
                 event_log: event_log.clone(),
                 tenant_id: tenant_id.clone(),
-                record_id: record_id.clone(),
+                record_id: record_id.to_string(),
                 correlation: correlation.clone(),
             });
     let completed_event_context =
@@ -2999,7 +3243,7 @@ async fn chat_completions(
             .map(|(event_log, tenant_id)| CompletedEventContext {
                 event_log: event_log.clone(),
                 tenant_id: tenant_id.clone(),
-                record_id: record_id.clone(),
+                record_id: record_id.to_string(),
                 correlation: correlation.clone(),
             });
     let budget_settled_event_context =
@@ -3008,7 +3252,7 @@ async fn chat_completions(
             .map(|(event_log, tenant_id)| BudgetSettledEventContext {
                 event_log: event_log.clone(),
                 tenant_id: tenant_id.clone(),
-                record_id: record_id.clone(),
+                record_id: record_id.to_string(),
                 correlation: correlation.clone(),
             });
     let prompt = messages
@@ -3017,28 +3261,52 @@ async fn chat_completions(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let exit = egress::Exit {
+        path: "/v1/chat/completions",
+        request_id: headers
+            .get(HEADER_REQUEST_ID)
+            .and_then(|value| value.to_str().ok()),
+        resident_only: false,
+        settles_paid: value.get("stream").and_then(serde_json::Value::as_bool) != Some(true),
+        completion_tokens: completion_reservation,
+    };
+    if let Some(egress) = egress.as_deref_mut() {
+        egress.settle_named(state, &mut parsed, &mut value, &exit);
+    }
+    let egress = egress.as_deref();
+    let Some(object) = value.as_object() else {
+        return error_envelope(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "request body must be a JSON object",
+        );
+    };
+    let model = object.get("model").and_then(|v| v.as_str());
+
     // Cloud tier (S7): `None` unless one is configured, in which case every hook below returns the local response
     // untouched. It is consulted only after the local path has already failed (see `cloud_tier`).
     let cloud_scope = cloud_tier::FallbackScope::new(cloud_tier::ScopeInputs {
-        state: &state,
-        headers: &headers,
+        state,
+        headers,
         body: &value,
         parsed: &parsed,
         pinned_local_by_content: inspection.tightened
             || inspection.killed
             || inspection.failed
-            || inspection.uninspectable,
+            || inspection.uninspectable
+            || egress.is_some_and(|egress| !egress.allows(cloud_tier::PROVIDER_ID)),
         content_tightened: inspection.tightened && !inspection.killed,
         prompt: &prompt,
         completion_tokens: completion_reservation,
-        record_id: &record_id,
-        lifecycle: &lifecycle,
+        record_id,
+        lifecycle,
         dev_no_key: dev_no_key_request,
         dispatched: dispatched_event_context.as_ref(),
         completed: completed_event_context.as_ref(),
+        egress,
     });
 
-    let policy_cards =
+    let mut policy_cards =
         dispatch::policy_cards(&state.role_bound_cards(), &state.routing_policy, &parsed);
     if policy_cards.cards.is_empty() {
         let reason = if policy_cards.route.fail_closed {
@@ -3050,7 +3318,7 @@ async fn chat_completions(
             && append_decided(
                 event_log.clone(),
                 tenant_id.clone(),
-                record_id.clone(),
+                record_id.to_string(),
                 &correlation,
                 &policy_cards.route,
                 None,
@@ -3076,6 +3344,10 @@ async fn chat_completions(
             original,
         )
         .await;
+    }
+
+    if let Some(egress) = egress {
+        egress.retain_candidates(&mut policy_cards.cards, &exit);
     }
 
     // Freeze one exact lifecycle-readiness view for every decision this
@@ -3106,10 +3378,8 @@ async fn chat_completions(
         &policy_cards.cards,
         &mut blocked,
         parsed.tenant_id.as_deref(),
-        headers
-            .get(HEADER_REQUEST_ID)
-            .and_then(|value| value.to_str().ok()),
-        "/v1/chat/completions",
+        exit.request_id,
+        exit.path,
     );
     let selection = dispatch::select_with_gate_fallback_and_completion(
         &policy_cards.cards,
@@ -3120,6 +3390,7 @@ async fn chat_completions(
         &blocked,
         completion_reservation,
         inspection.tightened && !inspection.killed,
+        egress.and_then(egress::Egress::external_route),
     );
     let rejection_reason = match &selection {
         Ok(_) => None,
@@ -3130,7 +3401,7 @@ async fn chat_completions(
         && append_decided(
             event_log.clone(),
             tenant_id.clone(),
-            record_id.clone(),
+            record_id.to_string(),
             &correlation,
             &policy_cards.route,
             selection.as_ref().ok(),
@@ -3189,7 +3460,7 @@ async fn chat_completions(
         let admitted = models::admission_generation(&selected.card);
         // 选中了一个没有就绪的托管引擎（门控降级放行）：不碰引擎，503 带原因；和别的本地失败一样，云端兜底（如果配置了）
         // 照常有机会接手。
-        if let Some(original) = managed_unavailable_response(&state, selected) {
+        if let Some(original) = managed_unavailable_response(state, selected) {
             let unavailable = BackendError::supervisor_unavailable();
             return cloud_tier::fallback(
                 cloud_scope.as_ref(),
@@ -3209,7 +3480,8 @@ async fn chat_completions(
                     idoris_policy::SUBSCRIPTION_PROVIDER_ID,
                     idoris_policy::breaker::CredentialClass::OAuth,
                     || async {
-                        subscription::dispatch::dispatch_selected(
+                        let before = egress.map(|egress| egress.sending(&selected.card));
+                        let result = subscription::dispatch::dispatch_selected(
                             selected,
                             privacy,
                             lifecycle.peer(),
@@ -3217,7 +3489,20 @@ async fn chat_completions(
                             messages.clone(),
                             lifecycle.cancellation_token(),
                         )
-                        .await
+                        .await;
+                        // Only a relay error comes from a CLI that was started.
+                        if let (Some(egress), Some(before)) = (egress, before)
+                            && !matches!(
+                                result,
+                                Ok(_)
+                                    | Err(
+                                        subscription::dispatch::SubscriptionDispatchError::Relay(_)
+                                    )
+                            )
+                        {
+                            egress.not_sent(before);
+                        }
+                        result
                     },
                     |result| {
                         use dispatch::ProviderOutcome;
@@ -3242,17 +3527,17 @@ async fn chat_completions(
                 Ok(chat) => subscription::response::success(
                     &chat,
                     &prompt,
-                    &record_id,
+                    record_id,
                     object
                         .get("stream")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
                 ),
                 Err(subscription::dispatch::SubscriptionDispatchError::Source(error)) => {
-                    subscription::response::source_rejection(error, &record_id)
+                    subscription::response::source_rejection(error, record_id)
                 }
                 Err(subscription::dispatch::SubscriptionDispatchError::Relay(error)) => {
-                    subscription::response::relay_failure(&error, &record_id)
+                    subscription::response::relay_failure(&error, record_id)
                 }
                 Err(subscription::dispatch::SubscriptionDispatchError::PrivacyForbidden) => {
                     rejection_response(idoris_policy::Rejection::LocalOnlyUnavailable)
@@ -3282,16 +3567,17 @@ async fn chat_completions(
             return idoris_backend::generation::scoped(
                 admitted,
                 chat_via_proxy(
-                    &state,
+                    state,
                     selected,
-                    &headers,
+                    headers,
                     &parsed,
                     &upstream_body,
-                    &record_id,
+                    record_id,
                     ProxyEventContexts {
                         budget_reserved: budget_event_context.as_ref(),
                         dispatched: dispatched_event_context.as_ref(),
                         completed: completed_event_context.as_ref(),
+                        egress,
                     },
                     budget_key_id.as_deref(),
                 ),
@@ -3361,9 +3647,9 @@ async fn chat_completions(
         // stream instead of the buffered chat call.
         if stream_requested {
             return chat_via_supervisor_stream(
-                &state,
+                state,
                 selected,
-                &headers,
+                headers,
                 &parsed,
                 &native,
                 &prompt,
@@ -3376,7 +3662,8 @@ async fn chat_completions(
                 dispatched_event_context.as_ref(),
                 completed_event_context.as_ref(),
                 budget_settled_event_context.as_ref(),
-                &lifecycle,
+                lifecycle,
+                egress,
             )
             .await;
         }
@@ -3391,9 +3678,10 @@ async fn chat_completions(
                 budget_settled_event_context.as_ref(),
             )
             .with_native(&native)
-            .with_headroom_breach_confirmed(headroom_breach_confirmed(&headers))
+            .with_headroom_breach_confirmed(headroom_breach_confirmed(headers))
             .with_budget_key_id(budget_key_id.as_deref())
-            .with_provider_admission(state.proxy.as_ref()),
+            .with_provider_admission(state.proxy.as_ref())
+            .with_egress(egress),
             &parsed,
             dispatch::DispatchInput::with_model(model, &prompt).with_affinity(affinity_key),
             messages,
@@ -3491,6 +3779,7 @@ struct ProxyEventContexts<'a> {
     budget_reserved: Option<&'a BudgetReservedEventContext>,
     dispatched: Option<&'a DispatchedEventContext>,
     completed: Option<&'a CompletedEventContext>,
+    egress: Option<&'a egress::Egress>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3576,6 +3865,9 @@ async fn chat_via_proxy_stream(
                 if let Some(context) = events.dispatched {
                     append_dispatched(context, selected).await?;
                     dispatched.store(true, Ordering::Release);
+                }
+                if let Some(egress) = events.egress {
+                    egress.sending(&selected.card);
                 }
                 Ok::<(), ()>(())
             },
@@ -3767,6 +4059,7 @@ async fn chat_via_supervisor_stream(
     completed_event_context: Option<&CompletedEventContext>,
     budget_settled_event_context: Option<&BudgetSettledEventContext>,
     lifecycle: &connection::RequestLifecycle,
+    egress: Option<&egress::Egress>,
 ) -> Response {
     if budget::is_paid(Some(selected.estimated_cost_minor)) {
         let mut response = error_envelope(
@@ -3791,7 +4084,8 @@ async fn chat_via_supervisor_stream(
     .with_native(native)
     .with_headroom_breach_confirmed(headroom_breach_confirmed(headers))
     .with_budget_key_id(budget_key_id)
-    .with_provider_admission(state.proxy.as_ref());
+    .with_provider_admission(state.proxy.as_ref())
+    .with_egress(egress);
     if let Some(ledger) = state.budget_ledger.as_ref() {
         execution = execution.with_budget_ledger_arc(ledger);
     }
@@ -4016,6 +4310,9 @@ async fn chat_via_proxy_buffered(
                         dispatched.store(true, Ordering::Release);
                     }
                     proxy_budget.arm()?;
+                    if let Some(egress) = events.egress {
+                        egress.sending(&selected.card);
+                    }
                     Ok::<(), ProxyObserverError>(())
                 },
             )
@@ -4034,6 +4331,9 @@ async fn chat_via_proxy_buffered(
                         if let Some(context) = events.dispatched {
                             append_dispatched(context, selected).await?;
                             dispatched_ref.store(true, Ordering::Release);
+                        }
+                        if let Some(egress) = events.egress {
+                            egress.sending(&selected.card);
                         }
                         Ok::<(), ProxyObserverError>(())
                     },
@@ -4072,6 +4372,11 @@ async fn chat_via_proxy_buffered(
             };
         }
     };
+    if outcome.execution == proxy::ExecutionDisposition::Replay
+        && let Some(egress) = events.egress
+    {
+        egress.sending(&selected.card);
+    }
     if is_paid && let Err(error) = proxy_budget.finish(&outcome) {
         return proxy_budget_error_response(error, selected);
     }

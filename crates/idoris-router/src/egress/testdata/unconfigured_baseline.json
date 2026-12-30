@@ -1,0 +1,1728 @@
+{
+  "clean": {
+    "body": "{ \"z\": 1.10, \"marker\": \"ext [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "41",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "f8fec01608eb3a2d9a292b9597d7daf0906cf68cfea2f86bcd2fd23297caa032"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "complex": {
+    "body": "{ \"z\": 1.10, \"marker\": \"ext [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "41",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "f8fec01608eb3a2d9a292b9597d7daf0906cf68cfea2f86bcd2fd23297caa032"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "destinations_header_is_ignored": {
+    "body": "{ \"z\": 1.10, \"marker\": \"ext [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "41",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "f8fec01608eb3a2d9a292b9597d7daf0906cf68cfea2f86bcd2fd23297caa032"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "embeddings": {
+    "body": "{ \"z\": 1.10, \"marker\": \"ext [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "41",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "9181197b3221b9cc8ad7c770493d74a691d3f951160d997754c13f95de521103"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "embeddings_tokens": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "local_only",
+          "reason": "uninspectable_content",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_tightened_by_content",
+            "privacy_loopback_only",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "b5afa1d5a8649be3e170182f5c7676dc512ee9626b34af05dd3b79054a71231a"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "file_tool_parameter": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "local_only",
+          "reason": "uninspectable_content",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_tightened_by_content",
+            "privacy_loopback_only",
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "6c57f0e46a3ec9b3bbfc0d0f197ef80d4b39f256a85f1184d13c29bc673e730b"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "image": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "local_only",
+          "reason": "uninspectable_content",
+          "sensitivity": "S3"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_tightened_by_content",
+            "privacy_loopback_only",
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "3c26a4ca78688246aff043eecee436b80a5fbd98168f25084de7c13dcb978e83"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "kill_switch": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "local_only",
+          "reason": "remote_kill_switch",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_loopback_only",
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "afcae337672b4e8c47c57407b54c8827df0a657b4302e474a5be48fdf4c0c032"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "kill_switch_and_id": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [
+            "cn_resident_id"
+          ],
+          "privacy": "local_only",
+          "reason": "remote_kill_switch",
+          "sensitivity": "S3"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_loopback_only",
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "db827cb0ac5479335f9c223efe799277e975e92e8ec500e2ca9cb6726ae4fef1"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "large_clean": {
+    "body": "{ \"z\": 1.10, \"marker\": \"ext [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "41",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "c95cc2deb99360920acdb4324f72c506ffe6212264412a3ba1624d70fc057980"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "local_only": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "local_only",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_loopback_only",
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "afcae337672b4e8c47c57407b54c8827df0a657b4302e474a5be48fdf4c0c032"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "messages": {
+    "body": "{ \"z\": 1.10, \"marker\": \"ext [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "41",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "fce47583f135fe2a8e384f3e4706d54f6b86dc808f0bc197b3957548773c7f90"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "messages_mobile": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [
+            "cn_mobile"
+          ],
+          "privacy": "local_only",
+          "reason": "privacy_tightened_by_content",
+          "sensitivity": "S2"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_tightened_by_content",
+            "privacy_loopback_only",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "deea0e315230cadbd8418b9cd542b6b6848768678c58d2e05f38736e2b6b8eb5"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "messages_stream": {
+    "body": "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ext [PERSON_1]\"}}]}\r\n\r\nevent: message_stop\ndata: {}\n\ndata: [DONE]\n\n",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-type": "text/event-stream",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "35499316a03199030bcddde0e89713a5376d133d2d8bb1155aa7e9375f7cc060"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "mobile": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [
+            "cn_mobile"
+          ],
+          "privacy": "local_only",
+          "reason": "privacy_tightened_by_content",
+          "sensitivity": "S2"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_tightened_by_content",
+            "privacy_loopback_only",
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "c2b9e24346d45e1321610031a0c874ad94611acc39464575a7b41bdbf29f253b"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "named_external": {
+    "body": "{ \"z\": 1.10, \"marker\": \"ext [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "41",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "f8fec01608eb3a2d9a292b9597d7daf0906cf68cfea2f86bcd2fd23297caa032"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "rerank": {
+    "body": "{ \"z\": 1.10, \"marker\": \"ext [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "41",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "dfe051c8cde0e3b81886089ef71f9211eca9492ae03d1f914c73dffcb140d00e"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "rerank_mobile": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [
+            "cn_mobile"
+          ],
+          "privacy": "local_only",
+          "reason": "privacy_tightened_by_content",
+          "sensitivity": "S2"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_tightened_by_content",
+            "privacy_loopback_only",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "f3f528fa34c8768bb2a3fd7f708f23849d3ba013ffaa2f1e825497ef6d0436d8"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "resident_id": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [
+            "cn_resident_id"
+          ],
+          "privacy": "local_only",
+          "reason": "privacy_tightened_by_content",
+          "sensitivity": "S3"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_tightened_by_content",
+            "privacy_loopback_only",
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "db827cb0ac5479335f9c223efe799277e975e92e8ec500e2ca9cb6726ae4fef1"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "stream": {
+    "body": "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ext [PERSON_1]\"}}]}\r\n\r\nevent: message_stop\ndata: {}\n\ndata: [DONE]\n\n",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "any",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "any"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "ext",
+          "reason_codes": [
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "ext",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-type": "text/event-stream",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "6432931d5bc5fcaabaf2bebe6bfe37d8a267e462c0be51a86d082435147141a2"
+        }
+      ],
+      "local": []
+    },
+    "status": 200
+  },
+  "too_large": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [
+            "input_limit_exceeded"
+          ],
+          "privacy": "local_only",
+          "reason": "privacy_tightened_by_content",
+          "sensitivity": "S3"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_tightened_by_content",
+            "privacy_loopback_only",
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "16a914b53af51d4ff49eda76b4179d7a370e70068618de2dd36b0c8473e6d966"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "undeclared": {
+    "body": "{ \"z\": 1.10, \"marker\": \"local [PERSON_1]\" }",
+    "events": [
+      {
+        "metadata": {},
+        "type": "request.received"
+      },
+      {
+        "metadata": {
+          "labels": [],
+          "privacy": "local_only",
+          "sensitivity": "S0"
+        },
+        "type": "inspected"
+      },
+      {
+        "metadata": {
+          "intent": "chat",
+          "privacy": "local_only"
+        },
+        "type": "profiled"
+      },
+      {
+        "metadata": {
+          "degraded": false,
+          "provider_id": "local",
+          "reason_codes": [
+            "privacy_loopback_only",
+            "role_matched:daily",
+            "budget_no_tenant_context",
+            "admission_ready"
+          ],
+          "rule_id": "default",
+          "served_locality": "loopback",
+          "status": "selected",
+          "tier": "local"
+        },
+        "type": "decided"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "attempted"
+        },
+        "type": "dispatched"
+      },
+      {
+        "metadata": {
+          "provider_id": "local",
+          "served_locality": "loopback",
+          "status": "success"
+        },
+        "type": "completed"
+      }
+    ],
+    "headers": {
+      "content-length": "43",
+      "content-type": "application/json",
+      "x-idoris-served-locality": "loopback"
+    },
+    "received": {
+      "ext": [],
+      "local": [
+        {
+          "headers": [
+            "accept",
+            "accept-encoding",
+            "content-length",
+            "content-type",
+            "host"
+          ],
+          "sha256": "afcae337672b4e8c47c57407b54c8827df0a657b4302e474a5be48fdf4c0c032"
+        }
+      ]
+    },
+    "status": 200
+  }
+}
