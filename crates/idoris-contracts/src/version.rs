@@ -49,4 +49,14 @@
 /// It is not a final verdict: iDoris re-runs the full discovery about once a minute and the upstream
 /// goes `ready` once a check completes. A real signature failure is still `engine_not_found`.
 /// Every 1.4.x field and behavior is unchanged.
-pub const CONTRACT_VERSION: &str = "1.5.0";
+///
+/// `1.6.0`: additive only (D1, iDoris as Agent24's resident service). New Admin write
+/// `PUT /admin/api/v1/roles/{daily|deep}` with body `{"model":"<id>"}` switches the managed oMLX
+/// card's role binding: the model is loaded first, then the binding shared by the data plane and
+/// Admin is switched and written back to the card. 200 is
+/// `{"role","model","previous","already_loaded","load_ms"}`; new `reason_code`s
+/// `role_switch_in_progress` (409, another switch is running; not queued) and
+/// `role_persist_failed` (500, the card could not be written; the binding is restored). Every item
+/// of `GET /admin/api/v1/roles` gains `bound_model` (the model id the role resolves to, or `null`).
+/// Every 1.5.x field and behavior is unchanged.
+pub const CONTRACT_VERSION: &str = "1.6.0";

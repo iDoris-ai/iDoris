@@ -1,6 +1,6 @@
 # iDoris × Agent24 分工边界与接口数据规范
 
-> **文档修订 1.10（草稿，D1 PR-A，2026-12-29）**：新增 §2.14「常驻服务启动（D1）」，只增不改：iDoris 作为 Agent24 通用「常驻服务」加载时的启动契约（依据设计文档 `docs/agent/plans/d1-resident-service.md`，与 Agent24 主会话定稿），含启动参数与 `data_dir`、启动密钥、单端口、就绪与退出（含父进程检查）、内存预算、旧状态导入与发布锁片段。本修订是草稿，待 PR-A 合并、把 `/health` 与 `/admin` 的实际返回形状发给 Agent24 确认后冻结；PR-B 的 `PUT /admin/api/v1/roles/{role}`、`GET roles` 返回绑定与首次自动配置不在本修订。不改变任何已冻结条款，不升 `CONTRACT_VERSION`。
+> **文档修订 1.10（草稿，D1 PR-A 与 PR-B，2026-12-29）**：新增 §2.14「常驻服务启动（D1）」，只增不改：iDoris 作为 Agent24 通用「常驻服务」加载时的契约（依据设计文档 `docs/agent/plans/d1-resident-service.md`，与 Agent24 主会话定稿）。PR-A 含启动参数与 `data_dir`、启动密钥、单端口、就绪与退出（含父进程检查）、内存预算、旧状态导入与发布锁片段；PR-B 增补 §2.14 第 8、9 条：`PUT /admin/api/v1/roles/{role}` 改日常/深度模型、`GET /admin/api/v1/roles` 返回每个角色当前绑定、首次自动配置。wire 契约升到 1.6.0：`CONTRACT_VERSION` 随 PR-B 升为 `1.6.0`（Rust、TS 与 conformance 三处一致），新增 `reason_code` 取值 `role_switch_in_progress`（409）与 `role_persist_failed`（500）。本修订仍是草稿，待 PR-A 与 PR-B 合并、把 `/health` 与 `/admin` 的实际返回形状发给 Agent24 确认后冻结。不改变任何已冻结条款。
 
 > **文档修订 1.9（wire 1.5.0，2026-12-28；owner 同日拍板，iDoris v0.7.3）**：只增不改。（1）`upstreams[].reason`（`/health` 与 Admin）新增取值 `engine_verify_timeout`，与 `state:"absent"` 配对：引擎的可执行文件在，但签名校验（`codesign --verify` 或 `codesign -d`，任一步）在时限内没跑完，多见于机器负载高时（oMLX.app 约 4 万个文件，平时约 5 秒，时限 60 秒）。签名校验结果缓存的清单遍历超时（§2.7.6 第 3 步）同样报这个原因码。这是「还没有结论」，不是「找不到引擎」，也不是签名错误：iDoris 约每 60 秒完整重查一次（所有权、端口、文件与签名检查一项不少），校验跑完并通过就转 `ready`，期间状态与原因保持不变、不计失败。签名真的不对（校验非零退出、团队不符等）与文件不存在仍是 `engine_not_found`，处理不变。iDoris 侧的事实只有这些；它不是终态原因，Agent24 界面不应把它当成「请安装引擎」。（2）**取代勘误六（8）与 §2.7.6 里「门控到点放弃的引擎冻结、要重启 iDoris」的口径**：门控到点放弃的托管引擎（`failed` + `startup_timeout`）同样约每 60 秒在后台完整重试一次：每次重试先确认半拉起的引擎已经停掉，起不来就回到 `failed` + `startup_timeout`（不发布 `starting`、不计 `failure_count`、不进熔断窗口），起来了就补建 Supervisor、首次采样成功才发布 `ready`。重试期间 Admin 的 `start` 仍是 409 `restart_required`（`restart_required:true`），恢复后解除。端口上的监听者在一个启动超时里答不上来、或端口情况反复变化直到超时（`unavailable` + `startup_timeout`）同样后台重试；后台重试里遇到 `port_in_use` 也继续重试，遇到配置性的失败（`budget_zero`、`base_unavailable`、`fence_pending`、模型目录取不到、`auth_required`、`auth_failed`）照常发布并停止重试。每次后台重试在 iDoris 日志里写一行。熔断（`failed` + `crash_loop`）降级放行之后仍冻结（日志写「已停止自动重试」）；没被冻结的熔断（曾经就绪、之后才熔断，或门控放行之前）仍每 60 秒半开重试一次（日志写「仍会每 60 秒再试一次」）；两种日志都写明可能的原因与恢复办法。不改 wire 字段。（3）§2.7.6 发现一步新增签名校验结果缓存（不改 wire）；新增 §2.11.6「建议给用户的提示」（文档，不进 wire）。`CONTRACT_VERSION` 升为 `1.5.0`，Rust、TS 与 conformance 三处一致；调用方仍按取值是否出现判断，对不认识的 `reason` 应容忍。
 
@@ -953,7 +953,7 @@ Agent24 经 agent24d 的 `/api/v1/idoris/*` 访问 Admin（R12-Q3）。Settings 
 
 ### 2.14 常驻服务启动（D1，修订 1.10 草稿）
 
-iDoris 作为 Agent24 通用「常驻服务」加载时的启动契约（v0.8.0，PR-A）。本节是草稿：待 PR-A 合并、把 `/health` 与 `/admin` 的实际返回形状发给 Agent24 确认后冻结。旧的 launcher 托管方式（§2.7）行为一个字节都不变，D2 再删。
+iDoris 作为 Agent24 通用「常驻服务」加载时的契约（v0.8.0，PR-A 与 PR-B）。本节是草稿：待 PR-A 与 PR-B 合并、把 `/health` 与 `/admin` 的实际返回形状发给 Agent24 确认后冻结。旧的 launcher 托管方式（§2.7）行为一个字节都不变，D2 再删。
 
 1. **启动**：Agent24 以 `idoris serve --port <n> --data-dir <绝对路径> --launch-secret-stdin` 启动。三个参数必须同时出现，顺序不限，只接受 `--port <n>` 这种空格分隔的写法，不接受 `--port=<n>`。新参数与旧参数（`--launcher-stdin`、`--admin-token-stdin`）不得混用，混用报用法错误。旧的三种形式（`serve`、`serve --admin-token-stdin`、`serve --launcher-stdin`）行为不变。新路径不读任何 `IDORIS_*` 环境变量，所有配置固定如下：
 
@@ -962,7 +962,7 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的启动契约（v0.8.0�
    | 监听 | `127.0.0.1:<port>`，单端口 |
    | 数据库 | `<data_dir>/idoris.sqlite3` |
    | 状态目录 | `<data_dir>/state` |
-   | 组件目录 | `<data_dir>/components`，首次由导入或首次配置生成（首次配置属 PR-B，本节不定义） |
+   | 组件目录 | `<data_dir>/components`，首次由导入或首次配置生成（首次配置见下第 9 条） |
    | catalog、routing-policy | 可执行文件旁的 `config/`（随包） |
    | 部署形态 | personal，固定 |
    | 订阅 | 与旧路径不设环境变量时的默认行为一致 |
@@ -981,6 +981,22 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的启动契约（v0.8.0�
 6. **旧状态导入（PR-A）**：新路径启动时，`<data_dir>` 里既没有 `idoris.sqlite3` 也没有 `components/`，并且旧根目录 `$HOME/Library/Application Support/Agent24/idoris` 存在，则导入旧状态。导入的内容：`data/idoris.sqlite3` 用 `VACUUM INTO` 拷成 `<data_dir>/idoris.sqlite3`（源库以只读方式打开，WAL 一并包含进来）；`installation.json` 里 `components_dir` 指向的那一代组件卡目录整目录拷到 `<data_dir>/components/`，其他代不拷；`data/cloud-tier/device.json`（如果有）拷到 `<data_dir>/cloud-tier/device.json`，权限 0600，目录 0700。不拷所有 `*.lock`、`run/`、`state/`（引擎所有权记录、加载围栏、omlx-base），以及 Agent24 自己的 consents、transactions、operations.json。旧目录不删。导入在打开数据库之前同步完成，只是本地拷贝；导入失败不影响启动：写一行日志，当作空目录继续启动。拷贝先写到同级临时目录，完成后 rename 到位，所以导入到一半中断也不会留下半成品，下次启动会重试。
 
 7. **发布**：发布说明附上锁片段，Agent24 照抄：`run: {form:"resident", args:["serve","--port","{port}","--data-dir","{data_dir}","--launch-secret-stdin"], ready_http_path:"/health", secret:"stdin"}`、`start:"background"`、`stop_grace_ms:17000`。`provides` 保留 `model-gateway`，`files` 不变。
+
+8. **改日常/深度模型（PR-B）**：`PUT /admin/api/v1/roles/{role}`，`role` 只能是 `daily` 或 `deep`，鉴权同其余 Admin 路由（启动密钥，见上第 2 条）。请求体：`{"model":"<oMLX 模型 id>"}`。执行顺序：先校验模型 id 并确认已安装；再用 Supervisor 加载新模型；加载成功后才切换内存里的绑定（`Arc<RwLock<..>>`，数据面与 Admin 共用一份），然后写回 `<data_dir>/components/omlx.yaml`；返回 200：`{"role","model","previous","already_loaded","load_ms"}`。失败一律不改绑定，相当于仍在原模型上：
+
+   | 情况 | 返回 |
+   |---|---|
+   | `role` 不是 `daily` 或 `deep` | 404 |
+   | 请求体不对 | 400 `unsupported_field` |
+   | 模型未安装 | 400 `model_not_installed` |
+   | 已有切换在进行 | 409 `role_switch_in_progress`，不排队 |
+   | Supervisor 忙 | 503 `supervisor_busy` |
+   | 加载失败 | 沿用预热（§2.11.2）的 503/504 |
+   | 写盘失败 | 500 `role_persist_failed`，内存绑定改回原值 |
+
+   在途请求：加载新模型期间绑定尚未切换，数据面请求仍按旧绑定路由；已经按旧绑定选卡、在途的请求继续在旧模型上完成，切换之后到达的请求按新绑定路由。任何失败都不改绑定，在途与后续请求都仍在原模型上。内存只够放下一个模型时，加载新模型会驱逐旧模型，此后若切换失败（例如写盘失败），绑定虽改回原值，旧模型已不在引擎里，之后的请求会重新冷加载旧模型。加载新模型这一段上限 190 秒（到点 504，绑定不变）；切换绑定和写回组件卡在这个期限之外、不会被中途取消，正常只需毫秒级。Agent24 客户端超时设 200 秒。`GET /admin/api/v1/roles` 在每个角色上新增当前绑定字段 `bound_model`：值为模型 id，未绑定为 `null`。
+
+9. **首次自动配置（PR-B）**：触发条件：组件目录里没有托管卡（在旧状态导入之后再判断）。触发时在打开组件目录、读卡之前**同步**完成：用进程内的 `setup omlx --managed` 逻辑生成托管卡，写到 `<data_dir>/components`。这一步只写文件、不连引擎：要找到并校验（含签名）oMLX 的 `omlx-cli`，正常不到 1 秒，签名首次校验约 6 秒，远低于 Agent24 的 60 秒就绪时限。失败（例如没装 oMLX）只在日志里记一行，不写任何文件，按现有组件目录继续启动。写好卡之后走正常启动：读卡、绑定端口（`/health` 返回 200）、由引擎管理器拉起引擎。`daily` 绑定 `recommend_chat` 的结果，但须该模型已安装，没安装就不绑；`deep` 留空。iDoris 不下载模型。`daily` 没有绑上时，`/health` 多一个字段 `daily_unbound_reason`（字符串）：推荐模型未安装是 `model_not_installed`，拿不到推荐是 `recommendation_unavailable`，推荐自己给出的原因原样照搬，首次配置失败时是 setup 的错误码；组件目录里已有非托管的 `omlx.yaml`、`subscription.yaml` 或伴生卡（用户自己写的，或导入来的旧卡）时，首次配置一个文件都不写、不覆盖它们，原因是 `unmanaged_cards_present`；绑上了或没有跑首次配置时这个字段不出现。引擎尚未就绪时，Agent24 按上第 4 条显示「准备中」；`daily_unbound_reason` 为 `model_not_installed` 时显示「缺模型」。
 
 ## 3. 拟议 v0.3.1 local_only 数据面切片（待联合验收）
 

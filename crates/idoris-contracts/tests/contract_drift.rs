@@ -91,7 +91,7 @@ fn admin_v0_roles_item_shape_matches_schema() {
     let schema = load_schema("admin-v0-roles.schema.json");
     assert_eq!(schema["type"], "array");
     let items = &schema["items"];
-    let expected: BTreeSet<String> = ["role", "aliases", "catalog_role"]
+    let expected: BTreeSet<String> = ["role", "aliases", "catalog_role", "bound_model"]
         .into_iter()
         .map(str::to_owned)
         .collect();

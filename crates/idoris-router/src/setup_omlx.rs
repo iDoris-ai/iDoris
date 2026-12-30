@@ -8,6 +8,11 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use idoris_contracts::ComponentCard;
+use idoris_contracts::load_policy::LoadMode;
+use idoris_recommender::catalog::{load_catalog, load_omlx_bindings};
+use idoris_recommender::chat_recommendation::{
+    RecommendInput, probed_gpu_available_bytes, recommend_chat,
+};
 use idoris_recommender::local_models::{default_models_dir, scan_local_models};
 #[cfg(unix)]
 use idoris_upstream::engine::{ListenerPolicy, ListenerVerifier, SystemInspector};
@@ -15,7 +20,7 @@ use idoris_upstream::engine::{ListenerPolicy, ListenerVerifier, SystemInspector}
 use idoris_upstream::omlx::engine::{OMLX_TEAM_ID, OmlxRecipe};
 use serde_json::Value;
 
-use crate::cli::SetupOptions;
+use crate::cli::{ManagedOptions, SetupOptions, SetupTarget};
 #[cfg(unix)]
 use crate::setup_engine::recipe_backed;
 use crate::setup_engine::{
@@ -378,6 +383,165 @@ const EMBED_ROLE: &str = "embed";
 /// Entry point. `api_key` is used only for probing.
 pub async fn run(options: &SetupOptions, api_key: Option<&str>) -> Result<Value, SetupError> {
     run_setup(&OmlxSetup::from_env(), options, api_key).await
+}
+
+/// 推荐算不出来，或这次没有可用的内存/目录输入。沿用 `GET /v1/recommendation` 失败时的 `reason_code`。
+const REASON_RECOMMENDATION_UNAVAILABLE: &str = "recommendation_unavailable";
+/// 推荐出了模型，但本机没装。沿用 `setup omlx --bind` 核对未安装模型时的错误码。
+const REASON_MODEL_NOT_INSTALLED: &str = "model_not_installed";
+
+/// 常驻服务首次自动配置的结果。失败也不当启动错误：调用方记 [`Self::log`]，按现有组件目录继续。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstOmlxConfig {
+    /// 这次调用了 `run_setup`（写成了，或者试过但没写成）。目录里已经有托管卡时为 false。
+    pub ran: bool,
+    /// `daily` 没绑上时的原因码。绑上了，或者这次没跑，都是 `None`。
+    pub daily_unbound_reason: Option<String>,
+    /// 一行启动日志；没有就不必写。
+    pub log: Option<String>,
+}
+
+/// 常驻服务的首次自动配置（设计文档「首次自动配置」）。
+///
+/// 组件目录里没有带 `idoris_managed` 的 oMLX 卡时，用托管模式写一张卡到 `components_dir`：
+/// `load_mode` 为 `on_demand`，不探测、不连接引擎，也不下载模型。`daily` 只在
+/// [`recommend_chat`] 的结果 `installed == true` 时绑定（预算传 `None`）；`deep` 不绑。
+/// 目录里已经有托管卡则什么都不写。
+pub async fn configure_managed_omlx_if_absent(
+    engine: &OmlxSetup,
+    components_dir: &Path,
+    catalog_path: Option<&Path>,
+    ram_bytes: Option<u64>,
+) -> FirstOmlxConfig {
+    if directory_has_managed_omlx(components_dir) {
+        return FirstOmlxConfig {
+            ran: false,
+            daily_unbound_reason: None,
+            log: None,
+        };
+    }
+    // 托管 setup 在非空目录上带 `force`，会替换下面这些固定文件名。目录里已经有其中任何一个（没有托管卡，
+    // 所以它是用户自己的卡，或者导入来的旧卡）就整个不写，留给用户自己决定，不覆盖。
+    if let Some(existing) = replaceable_files(engine)
+        .into_iter()
+        .find(|name| components_dir.join(name).exists())
+    {
+        return FirstOmlxConfig {
+            ran: false,
+            daily_unbound_reason: Some(UNMANAGED_CARDS_PRESENT.to_string()),
+            log: Some(format!(
+                "组件目录里已有非托管的 {existing}，首次配置不写托管卡、不覆盖它；按现有组件目录继续启动"
+            )),
+        };
+    }
+    let choice = daily_binding(engine, catalog_path, ram_bytes);
+    let bindings = match &choice {
+        DailyChoice::Bind(model_id) => vec![("daily".to_string(), model_id.clone())],
+        DailyChoice::Skip(_) => Vec::new(),
+    };
+    let force = std::fs::read_dir(components_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some());
+    let options = SetupOptions {
+        target: SetupTarget::Managed(ManagedOptions::default()),
+        out_dir: components_dir.to_path_buf(),
+        bindings,
+        load_mode: LoadMode::OnDemand,
+        api_key_stdin: false,
+        force,
+    };
+    match run_setup(engine, &options, None).await {
+        Ok(_) => {
+            let (daily_unbound_reason, log) = match choice {
+                DailyChoice::Bind(model_id) => {
+                    (None, format!("首次配置已写好托管卡，daily 绑定 {model_id}"))
+                }
+                DailyChoice::Skip(reason) => (
+                    Some(reason.clone()),
+                    format!("首次配置已写好托管卡，daily 未绑定：{reason}"),
+                ),
+            };
+            FirstOmlxConfig {
+                ran: true,
+                daily_unbound_reason,
+                log: Some(log),
+            }
+        }
+        Err(error) => FirstOmlxConfig {
+            ran: true,
+            daily_unbound_reason: Some(error.code.to_string()),
+            log: Some(format!(
+                "首次配置没有写成（{}）：{}；按现有组件目录继续启动",
+                error.code, error.message
+            )),
+        },
+    }
+}
+
+/// 目录里已有托管 setup 会替换的同名文件，首次配置没有写（`/health.daily_unbound_reason`）。
+pub const UNMANAGED_CARDS_PRESENT: &str = "unmanaged_cards_present";
+
+/// 托管 setup 带 `force` 时会替换或删除的文件名：卡、固定文件、伴生卡。
+fn replaceable_files(engine: &OmlxSetup) -> Vec<&str> {
+    let mut names = vec![engine.card_file()];
+    names.extend(engine.static_files().iter().map(|(name, _)| *name));
+    names.extend(engine.companion_files().iter().copied());
+    names
+}
+
+enum DailyChoice {
+    Bind(String),
+    Skip(String),
+}
+
+fn daily_binding(
+    engine: &OmlxSetup,
+    catalog_path: Option<&Path>,
+    ram_bytes: Option<u64>,
+) -> DailyChoice {
+    let (Some(catalog_path), Some(ram_bytes)) = (catalog_path, ram_bytes) else {
+        return DailyChoice::Skip(REASON_RECOMMENDATION_UNAVAILABLE.to_string());
+    };
+    let models_dir = match engine.managed_models_dir() {
+        Ok(dir) => dir,
+        Err(_) => return DailyChoice::Skip(REASON_RECOMMENDATION_UNAVAILABLE.to_string()),
+    };
+    let catalog = match load_catalog(catalog_path) {
+        Ok(catalog) => catalog,
+        Err(_) => return DailyChoice::Skip(REASON_RECOMMENDATION_UNAVAILABLE.to_string()),
+    };
+    let bindings = match load_omlx_bindings(catalog_path) {
+        Ok(bindings) => bindings,
+        Err(_) => return DailyChoice::Skip(REASON_RECOMMENDATION_UNAVAILABLE.to_string()),
+    };
+    let installed = scan_local_models(&models_dir, &bindings);
+    let recommendation = match recommend_chat(&RecommendInput {
+        ram_bytes,
+        allocated_budget_bytes: None,
+        gpu_available_bytes: probed_gpu_available_bytes(ram_bytes),
+        installed: &installed,
+        catalog: &catalog,
+        bindings: &bindings,
+    }) {
+        Ok(recommendation) => recommendation,
+        Err(_) => return DailyChoice::Skip(REASON_RECOMMENDATION_UNAVAILABLE.to_string()),
+    };
+    match (recommendation.model_id, recommendation.installed) {
+        (Some(model_id), true) => DailyChoice::Bind(model_id),
+        (Some(_), false) => DailyChoice::Skip(REASON_MODEL_NOT_INSTALLED.to_string()),
+        (None, _) => DailyChoice::Skip(recommendation.reason),
+    }
+}
+
+/// 目录里有一张加载得了、且声明由 iDoris 托管的 oMLX 卡。目录不存在、读不了、或没有任何托管 oMLX 卡都是 false。
+fn directory_has_managed_omlx(dir: &Path) -> bool {
+    let Ok(cards) = crate::components::load_components(dir, false) else {
+        return false;
+    };
+    cards.iter().any(|card| {
+        crate::engine_kind::engine_identity(card)
+            .is_ok_and(|identity| identity.managed && identity.engine_kind == "omlx")
+    })
 }
 
 pub const KEY_ENV: &str = idoris_upstream::omlx::OMLX_API_KEY_ENV;

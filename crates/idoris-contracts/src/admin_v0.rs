@@ -42,6 +42,18 @@ pub struct AdminRole {
     pub role: String,
     pub aliases: Vec<String>,
     pub catalog_role: bool,
+    /// wire 1.6.0: the concrete model id this role currently resolves to, or `null` when nothing is
+    /// bound. Always present (`deserialize_with` keeps a missing field an error, as in the schema).
+    #[serde(deserialize_with = "required_nullable_string")]
+    pub bound_model: Option<String>,
+}
+
+/// A field that must be present but may be `null` (JSON Schema `required` + `oneOf [string, null]`).
+fn required_nullable_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +66,7 @@ impl Contract for AdminRolesResponse {
             !non_empty(&role.role)
                 || role.aliases.is_empty()
                 || role.aliases.iter().any(|alias| !non_empty(alias))
+                || role.bound_model.as_deref().is_some_and(str::is_empty)
         }) {
             return Err(ContractError::new(
                 "admin role names and aliases must not be empty",

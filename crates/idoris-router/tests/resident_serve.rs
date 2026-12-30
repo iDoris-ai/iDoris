@@ -2,6 +2,10 @@
 //!
 //! 按 Agent24 内核的方式起进程：清空环境，只留 `PATH`、`HOME`、`TMPDIR`、`LANG`（另故意设一个指向别处的 `IDORIS_PORT`，
 //! 断言它不生效），stdin 写一行启动密钥后关闭。没有组件目录（空目录启动），不拉起任何引擎。
+//!
+//! 空目录启动会先跑首次自动配置：找到并校验了 oMLX 的 `omlx-cli` 就生成托管卡、随后拉起引擎。测试的 `HOME` 是临时目录，
+//! `~/Applications` 下没有 oMLX；系统级的 `/Applications/oMLX.app` 无法靠 `HOME` 挡住，所以本机装了它时主用例跳过
+//! （否则会拉起真实的 oMLX），没装时（CI）首次配置失败只记日志、不建组件目录，断言原样成立。
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -156,6 +160,13 @@ async fn status_of(port: u16, path: &str, bearer: Option<&str>) -> u16 {
 
 #[tokio::test]
 async fn resident_serve_uses_one_port_and_the_launch_secret_on_both_planes() {
+    if Path::new(idoris_upstream::omlx::engine::SYSTEM_APP_EXECUTABLE).exists() {
+        eprintln!(
+            "skipped: {} exists, so first-run setup would write a managed card and start the real oMLX",
+            idoris_upstream::omlx::engine::SYSTEM_APP_EXECUTABLE
+        );
+        return;
+    }
     let fixture = fixture();
     seed_stored_key(&fixture.data_dir);
     let port = free_port();
