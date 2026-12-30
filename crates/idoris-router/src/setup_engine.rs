@@ -1128,6 +1128,24 @@ pub fn lock_out_dir(out_dir: &Path) -> Result<DirLock, SetupError> {
     }
 }
 
+/// 不等待地锁已存在的 `out_dir`（与 [`lock_out_dir`] 同一把）。别人正拿着、目录不存在、锁不了都是 `None`。
+pub(crate) fn try_lock_out_dir(out_dir: &Path) -> Option<DirLock> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{Flock, FlockArg};
+        if !out_dir.is_dir() {
+            return None;
+        }
+        let file = std::fs::File::open(out_dir).ok()?;
+        let flock = Flock::lock(file, FlockArg::LockExclusiveNonblock).ok()?;
+        Some(DirLock { _flock: flock })
+    }
+    #[cfg(not(unix))]
+    {
+        out_dir.is_dir().then_some(DirLock {})
+    }
+}
+
 #[cfg(not(unix))]
 pub fn lock_out_dir(_out_dir: &Path) -> Result<DirLock, SetupError> {
     Ok(DirLock {})
@@ -1597,9 +1615,22 @@ pub fn write_added_hooked(
     card: &ComponentCard,
     hook: Option<&CommitHook>,
 ) -> Result<PathBuf, SetupError> {
-    let io = |e: std::io::Error| SetupError::new("write_failed", format!("写入失败：{e}"));
     check_card_file_name(file)?;
-    let _lock = lock_out_dir(out_dir)?;
+    let lock = lock_out_dir(out_dir)?;
+    write_added_locked(out_dir, force, file, content, card, hook, &lock)
+}
+
+/// [`write_added_hooked`] 拿到锁之后的部分：调用方要在同一把锁里先读卡、再决定写什么时直接用它。
+pub(crate) fn write_added_locked(
+    out_dir: &Path,
+    force: bool,
+    file: &str,
+    content: &str,
+    card: &ComponentCard,
+    hook: Option<&CommitHook>,
+    _lock: &DirLock,
+) -> Result<PathBuf, SetupError> {
+    let io = |e: std::io::Error| SetupError::new("write_failed", format!("写入失败：{e}"));
     if out_dir.is_dir() {
         check_name_collisions(out_dir, &[file])?;
     }

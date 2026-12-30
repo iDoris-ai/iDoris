@@ -283,6 +283,15 @@ impl FakeOmlx {
             .count()
     }
 
+    /// 每个 `POST /v1/embeddings` 请求体里的 `model`，按先后。
+    pub fn embedding_models(&self) -> Vec<String> {
+        std::fs::read_to_string(self.record_dir.join("embedding-models.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Admin 请求记录（[`Behavior::admin_api`]）：哪个进程收到了什么、带的 cookie 是不是它自己签发的。
     pub fn admin_requests(&self) -> Vec<AdminRequest> {
         std::fs::read_to_string(self.record_dir.join("admin.log"))
@@ -554,6 +563,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 LOADED.discard(MODEL)
             return self.reply(200, {{}})
         if self.path == "/v1/embeddings":
+            with LOCK:
+                with open(os.path.join(RECORDS, "embedding-models.log"), "a") as f:
+                    f.write("%s\n" % payload.get("model"))
             hold("hold-embeddings")
             return self.reply(200, {{"object": "list", "model": "embed-model", "data": [{{"object": "embedding", "index": 0, "embedding": [0.0]}}]}})
         if self.path == "/v1/chat/completions" and isinstance(payload, dict) and payload.get("stream") is True:

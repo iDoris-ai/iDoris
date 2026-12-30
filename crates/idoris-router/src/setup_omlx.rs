@@ -24,8 +24,8 @@ use crate::cli::{ManagedOptions, SetupOptions, SetupTarget};
 #[cfg(unix)]
 use crate::setup_engine::recipe_backed;
 use crate::setup_engine::{
-    Accept, CommitHook, FindFailure, FoundExecutable, MANAGED_PORT_RANGE, Probed, Reply,
-    SetupEngine, get_json, probe_client, run_setup,
+    Accept, CommitHook, DirLock, FindFailure, FoundExecutable, MANAGED_PORT_RANGE, Probed, Reply,
+    SetupEngine, get_json, probe_client, run_setup, try_lock_out_dir, write_added_locked,
 };
 pub use crate::setup_engine::{SetupError, read_api_key};
 
@@ -476,6 +476,69 @@ pub async fn configure_managed_omlx_if_absent(
             )),
         },
     }
+}
+
+/// 自动绑定 `embed` 时只认这一个模型：Agent24 的向量库按它建，换成别的嵌入模型已有的向量就对不上了。
+pub const EMBED_MODEL: &str = "bge-m3-mlx-fp16";
+
+/// 常驻服务每次启动、首次自动配置之后调用：给托管 oMLX 主卡补上 `embed` 的伴生卡，绑定 [`EMBED_MODEL`]。
+///
+/// 只在组件目录里有 iDoris 托管的 oMLX 卡（挑法与启动时的 `plan_upstreams` 相同）、没有任何卡绑定 `embed`、
+/// 伴生卡文件不存在、模型已装好时才写，而且只新增伴生卡这一个文件；endpoint 取现有主卡的。
+/// 判断和写入在同一把目录锁里；锁正被别的 `idoris setup` 拿着就不等，这次跳过，下次启动再补。
+/// 不下载模型，不连引擎。返回一行启动日志；没有什么要做就是 `None`。失败也只有日志，不影响启动。
+pub fn bind_embed_if_absent(engine: &OmlxSetup, components_dir: &Path) -> Option<String> {
+    if !components_dir.is_dir() {
+        return None;
+    }
+    let Some(lock) = try_lock_out_dir(components_dir) else {
+        return Some("组件目录正被占用，这次不检查 embed 的自动绑定，下次启动再试".to_string());
+    };
+    let cards = crate::components::load_components(components_dir, false).ok()?;
+    let main_id = crate::readiness::plan_upstreams(&cards)
+        .ok()?
+        .into_iter()
+        .find(|plan| plan.identity.managed && plan.identity.engine_kind == "omlx")?
+        .id;
+    let main = cards.iter().find(|card| card.provider.id == main_id)?;
+    let bound = cards.iter().any(|card| {
+        crate::dispatch::role_models(card).is_ok_and(|models| models.contains_key(EMBED_ROLE))
+    });
+    // `symlink_metadata`：断掉的符号链接也算文件已经在。
+    if bound || std::fs::symlink_metadata(components_dir.join(EMBED_COMPANION_FILE)).is_ok() {
+        return None;
+    }
+    if !engine
+        .installed_models()?
+        .iter()
+        .any(|model| model == EMBED_MODEL)
+    {
+        return None;
+    }
+    Some(
+        match write_embed_companion(engine, components_dir, main, &lock) {
+            Ok(()) => format!("已自动绑定 embed：{EMBED_MODEL}（新增 {EMBED_COMPANION_FILE}）"),
+            Err(error) => format!(
+                "自动绑定 embed 没有写成（{}）：{}；按现有组件目录继续启动",
+                error.code, error.message
+            ),
+        },
+    )
+}
+
+fn write_embed_companion(
+    engine: &OmlxSetup,
+    components_dir: &Path,
+    main: &ComponentCard,
+    lock: &DirLock,
+) -> Result<(), SetupError> {
+    let bindings = [(EMBED_ROLE.to_string(), EMBED_MODEL.to_string())];
+    let Some((file, card)) = engine.companion_card(main, &bindings)? else {
+        return Ok(());
+    };
+    let yaml = serde_yaml::to_string(&card)
+        .map_err(|e| SetupError::new("validation_failed", format!("生成组件卡失败：{e}")))?;
+    write_added_locked(components_dir, false, &file, &yaml, &card, None, lock).map(|_| ())
 }
 
 /// 目录里已有托管 setup 会替换的同名文件，首次配置没有写（`/health.daily_unbound_reason`）。
