@@ -521,6 +521,8 @@ enum ServeMode {
 /// 常驻服务形式由 `--data-dir` 派生的路径（设计文档 `docs/agent/plans/d1-resident-service.md`「启动」那张表）。
 struct ResidentPaths {
     port: u16,
+    /// `--test-isolated`：不导入旧状态、不自动配置，组件目录按空的处理，所以没有任何引擎可以拉起或探测。
+    test_isolated: bool,
     data_dir: std::path::PathBuf,
     db_path: std::path::PathBuf,
     state_dir: std::path::PathBuf,
@@ -532,6 +534,7 @@ impl ResidentPaths {
         let data_dir = options.data_dir;
         Self {
             port: options.port,
+            test_isolated: options.test_isolated,
             db_path: data_dir.join("idoris.sqlite3"),
             state_dir: data_dir.join("state"),
             components_dir: data_dir.join("components"),
@@ -670,13 +673,22 @@ async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String
         spawn_parent_watch(stop.clone());
         // 引擎管理器与 oMLX 加载围栏共用的状态根：`<data_dir>/state`，不看 `IDORIS_STATE_DIR`/`HOME`。
         idoris_upstream::engine::set_process_state_dir(paths.state_dir.clone());
+    }
+    let test_isolated = resident.as_ref().is_some_and(|paths| paths.test_isolated);
+    if test_isolated {
+        say_error(
+            "测试隔离模式（--test-isolated）：不导入旧状态、不自动配置，忽略组件目录里的卡，不拉起也不探测任何引擎；仅供自动化测试",
+        );
+    }
+    if let Some(paths) = resident.as_ref().filter(|_| !test_isolated) {
         // 旧状态导入（设计文档「旧状态导入」）：在打开数据库、读组件目录之前同步完成；失败只记一行日志，当作空目录继续。
         import_legacy_state(&paths.data_dir);
         // 首次自动配置。没有「已经对外服务之后再挂一张卡、再让引擎管理器拉起」的路径：管理器只按
         // 下面加载到的卡构造。setup 只写文件、不连引擎，所以在加载组件之前同步做完，然后走正常启动。
         // 失败只记一行日志，按现有目录继续。
+        let engine = idoris_router::setup_omlx::OmlxSetup::from_env();
         let outcome = idoris_router::setup_omlx::configure_managed_omlx_if_absent(
-            &idoris_router::setup_omlx::OmlxSetup::from_env(),
+            &engine,
             &paths.components_dir,
             config::bundled_path("config/catalog.yaml").ok().as_deref(),
             host_facts::current_ram_bytes().ok(),
@@ -686,6 +698,12 @@ async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String
             say_error(&line);
         }
         daily_unbound_reason = outcome.daily_unbound_reason;
+        // 嵌入模型的自动绑定：首次配置刚写好的托管卡、以前就有的托管卡都走这里；与 daily 绑没绑上无关。
+        if let Some(line) =
+            idoris_router::setup_omlx::bind_embed_if_absent(&engine, &paths.components_dir)
+        {
+            say_error(&line);
+        }
     }
     // 接口规范 §2.7.3：`started_at_ms` 是 iDoris 开始 `run()` 时的 Unix 毫秒（墙钟），发现文件与 `/health` 用同一个值。
     let started_at_ms = readiness::unix_millis_now();
@@ -782,8 +800,10 @@ async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String
     // 对它加共享锁（与 `idoris setup` 的独占锁同一把：不会读到 setup 落盘到一半的卡集合）、相对锁住的目录读卡、发布给 launcher 的
     // `launch.components_dir` 用的都是这同一个结果。
     // 常驻服务形式：组件目录还没有（没有可导入的旧状态，首次配置还没做）就按空目录启动，不替它建目录。
-    let resident_without_components = resident.is_some() && !components_dir_raw.exists();
-    if resident_without_components {
+    // 测试隔离模式也按空目录启动，不管目录里有什么：没有卡，就没有引擎可拉起、可探测，也没有请求能转发出去。
+    let resident_without_components =
+        test_isolated || (resident.is_some() && !components_dir_raw.exists());
+    if resident_without_components && !test_isolated {
         say_error(&format!(
             "组件目录 \"{}\" 还不存在：按空目录启动",
             components_dir_raw.display()

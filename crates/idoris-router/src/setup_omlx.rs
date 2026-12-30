@@ -21,11 +21,12 @@ use idoris_upstream::omlx::engine::{OMLX_TEAM_ID, OmlxRecipe};
 use serde_json::Value;
 
 use crate::cli::{ManagedOptions, SetupOptions, SetupTarget};
+use crate::roles::is_managed_omlx;
 #[cfg(unix)]
 use crate::setup_engine::recipe_backed;
 use crate::setup_engine::{
     Accept, CommitHook, FindFailure, FoundExecutable, MANAGED_PORT_RANGE, Probed, Reply,
-    SetupEngine, get_json, probe_client, run_setup,
+    SetupEngine, get_json, probe_client, run_setup, write_added,
 };
 pub use crate::setup_engine::{SetupError, read_api_key};
 
@@ -478,6 +479,54 @@ pub async fn configure_managed_omlx_if_absent(
     }
 }
 
+/// 自动绑定 `embed` 时只认这一个模型：Agent24 的向量库按它建，换成别的嵌入模型已有的向量就对不上了。
+pub const EMBED_MODEL: &str = "bge-m3-mlx-fp16";
+
+/// 常驻服务每次启动、首次自动配置之后调用：给托管 oMLX 主卡补上 `embed` 的伴生卡，绑定 [`EMBED_MODEL`]。
+///
+/// 只在组件目录里有 iDoris 托管的 oMLX 卡、没有任何卡绑定 `embed`、伴生卡文件不存在、模型已装好时才写，
+/// 而且只新增伴生卡这一个文件（[`write_added`]：目录锁、整体校验、不覆盖已有文件）；endpoint 取现有主卡的。
+/// 不下载模型，不连引擎。返回一行启动日志；没有什么要做就是 `None`。失败也只有日志，不影响启动。
+pub fn bind_embed_if_absent(engine: &OmlxSetup, components_dir: &Path) -> Option<String> {
+    let cards = crate::components::load_components(components_dir, false).ok()?;
+    let main = cards.iter().find(|card| is_managed_omlx(card))?;
+    let bound = cards.iter().any(|card| {
+        crate::dispatch::role_models(card).is_ok_and(|models| models.contains_key(EMBED_ROLE))
+    });
+    // `symlink_metadata`：断掉的符号链接也算文件已经在。
+    if bound || std::fs::symlink_metadata(components_dir.join(EMBED_COMPANION_FILE)).is_ok() {
+        return None;
+    }
+    if !engine
+        .installed_models()?
+        .iter()
+        .any(|model| model == EMBED_MODEL)
+    {
+        return None;
+    }
+    Some(match write_embed_companion(engine, components_dir, main) {
+        Ok(()) => format!("已自动绑定 embed：{EMBED_MODEL}（新增 {EMBED_COMPANION_FILE}）"),
+        Err(error) => format!(
+            "自动绑定 embed 没有写成（{}）：{}；按现有组件目录继续启动",
+            error.code, error.message
+        ),
+    })
+}
+
+fn write_embed_companion(
+    engine: &OmlxSetup,
+    components_dir: &Path,
+    main: &ComponentCard,
+) -> Result<(), SetupError> {
+    let bindings = [(EMBED_ROLE.to_string(), EMBED_MODEL.to_string())];
+    let Some((file, card)) = engine.companion_card(main, &bindings)? else {
+        return Ok(());
+    };
+    let yaml = serde_yaml::to_string(&card)
+        .map_err(|e| SetupError::new("validation_failed", format!("生成组件卡失败：{e}")))?;
+    write_added(components_dir, false, &file, &yaml, &card).map(|_| ())
+}
+
 /// 目录里已有托管 setup 会替换的同名文件，首次配置没有写（`/health.daily_unbound_reason`）。
 pub const UNMANAGED_CARDS_PRESENT: &str = "unmanaged_cards_present";
 
@@ -538,10 +587,7 @@ fn directory_has_managed_omlx(dir: &Path) -> bool {
     let Ok(cards) = crate::components::load_components(dir, false) else {
         return false;
     };
-    cards.iter().any(|card| {
-        crate::engine_kind::engine_identity(card)
-            .is_ok_and(|identity| identity.managed && identity.engine_kind == "omlx")
-    })
+    cards.iter().any(is_managed_omlx)
 }
 
 pub const KEY_ENV: &str = idoris_upstream::omlx::OMLX_API_KEY_ENV;

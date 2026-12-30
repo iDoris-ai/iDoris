@@ -569,6 +569,90 @@ async fn a_missing_engine_is_spawned_and_the_health_answers_before_the_full_rout
     );
 }
 
+/// 自动绑定嵌入模型的端到端：首次配置写出的卡、对已有托管卡补绑写出的卡，被正常启动加载之后，`/v1/embeddings` 请求
+/// `idoris/embed` 到达引擎，发出的 `model` 是 `bge-m3-mlx-fp16`；`GET roles` 如实报告绑定。
+#[tokio::test]
+async fn the_automatic_embed_binding_reaches_the_engine_with_the_concrete_model() {
+    use idoris_router::setup_omlx::{
+        OmlxSetup, bind_embed_if_absent, configure_managed_omlx_if_absent,
+    };
+    for first_config in [true, false] {
+        let env = Env::new();
+        let model = env.home.path().join(".omlx/models/bge-m3-mlx-fp16");
+        fs::create_dir_all(&model).unwrap();
+        fs::write(model.join("config.json"), "{}").unwrap();
+        fs::write(model.join("model.safetensors"), b"w").unwrap();
+        // 只给写卡用的 `omlx-cli`：只答 `--version`，不进假引擎的启动记录。
+        let cli = env.work.path().join("version-only-cli");
+        fs::write(&cli, "#!/bin/sh\necho 0.6.4-fake\n").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        let setup = OmlxSetup::new(Some(env.home.path().to_path_buf()))
+            .with_explicit_executable(&cli)
+            .with_managed_port_range(env.port..=env.port);
+        if first_config {
+            fs::remove_file(env.components.path().join("omlx.yaml")).unwrap();
+            let outcome =
+                configure_managed_omlx_if_absent(&setup, env.components.path(), None, None).await;
+            assert!(outcome.ran, "{outcome:?}");
+        }
+        let log = bind_embed_if_absent(&setup, env.components.path());
+        assert!(
+            env.components.path().join("omlx-embed.yaml").exists(),
+            "{log:?}"
+        );
+
+        let fake = env.fake(
+            "engine",
+            &Behavior {
+                stateful_models: true,
+                ..Behavior::default()
+            },
+        );
+        let (mut child, data_port, admin_port) =
+            env.start(&env.frame(&fake.executable, json!({}), json!({})));
+        let client = http();
+        omlx_until(&client, data_port, "ready").await;
+        env.reaper.track(fake.launch(0)["pid"].as_u64().unwrap());
+        health_until(&client, data_port, |body| body["phase"] == "ready").await;
+
+        let roles: Value = client
+            .get(format!("http://127.0.0.1:{admin_port}/admin/api/v1/roles"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bound = |role: &str| {
+            roles
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["role"] == role)
+                .unwrap()["bound_model"]
+                .clone()
+        };
+        assert_eq!(bound("embed"), "bge-m3-mlx-fp16", "{roles}");
+        assert_eq!(bound("daily"), Value::Null, "{roles}");
+
+        let response = client
+            .post(format!("http://127.0.0.1:{data_port}/v1/embeddings"))
+            .json(&json!({"model": "idoris/embed", "input": "hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "first_config={first_config}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["data"][0]["embedding"], json!([0.0]), "{body}");
+        assert_eq!(fake.embedding_models(), ["bge-m3-mlx-fp16"]);
+
+        send("-TERM", child.id());
+        let status = wait_exit(&mut child, Duration::from_secs(30));
+        assert_eq!(status.code(), Some(0), "stderr: {}", stderr_of(&mut child));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // 启动命令：落盘的设置每次都传，环境清洗，iDoris 自己的 base，模型目录取自 S4 的 managed_models_dir()
 // ---------------------------------------------------------------------------------------------
