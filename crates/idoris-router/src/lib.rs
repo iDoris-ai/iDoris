@@ -960,6 +960,7 @@ async fn embeddings(
         &mut parsed,
         &record_id,
         egress::Wire::OpenAi,
+        idoris_policy::Role::Embed,
         value,
         body.len(),
     )
@@ -1272,6 +1273,7 @@ async fn rerank(
         &mut parsed,
         &record_id,
         egress::Wire::OpenAi,
+        idoris_policy::Role::Rerank,
         value,
         body.len(),
     )
@@ -1595,6 +1597,7 @@ async fn messages(
         &mut parsed,
         &record_id,
         egress::Wire::Anthropic,
+        idoris_policy::Role::Daily,
         value,
         body.len(),
     )
@@ -1931,6 +1934,7 @@ async fn messages_stream(
                     .headers_mut()
                     .insert(axum::http::header::CONTENT_TYPE, value);
             }
+            response.extensions_mut().insert(egress::Streamed);
             if let Ok(value) = HeaderValue::from_str(locality_str(selected.served_locality)) {
                 response.headers_mut().insert(HEADER_SERVED_LOCALITY, value);
             }
@@ -3131,6 +3135,7 @@ async fn chat_completions(
         &mut parsed,
         &record_id,
         egress::Wire::OpenAi,
+        idoris_policy::Role::Daily,
         value,
         body.len(),
     )
@@ -3930,6 +3935,7 @@ async fn chat_via_proxy_stream(
                     .headers_mut()
                     .insert(axum::http::header::CONTENT_TYPE, v);
             }
+            response.extensions_mut().insert(egress::Streamed);
             if let Ok(v) = HeaderValue::from_str(locality_str(selected.served_locality)) {
                 response.headers_mut().insert(HEADER_SERVED_LOCALITY, v);
             }

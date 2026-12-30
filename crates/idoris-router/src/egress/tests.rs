@@ -956,7 +956,9 @@ async fn a_named_external_the_route_refuses_is_served_by_the_matching_local_mode
             "model": "ext", "query": NAME, "documents": [NAME], "input": [NAME],
             "messages": [{"role": "user", "content": NAME}],
         });
-        let reply = rig.send(path, &[ANY, TO_EXT], &body).await;
+        // 调用方声明的能力不决定改用哪个本机角色。
+        let headers = [ANY, TO_EXT, ("x-idoris-capabilities", "chat,embedding")];
+        let reply = rig.send(path, &headers, &body).await;
         assert_eq!(reply.status, 200, "{path}");
         reply.assert_privacy("local", None, "0");
         assert!(reply.text.contains(NAME), "{path}");
@@ -1052,12 +1054,52 @@ async fn an_upstream_that_never_connected_is_not_recorded_as_external() {
     }
 }
 
-#[test]
-fn sse_without_its_content_type_is_still_restored_across_events() {
+#[tokio::test]
+async fn a_mislabelled_stream_is_still_restored_event_by_event() {
+    let rig = Rig::new(EgressMode::Redact, &["ext"]).await;
+    rig.ext.reset().await;
     let raw = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[PERS\"}}]}\n\n\
                data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ON_1]\"}}]}\n\ndata: [DONE]\n\n";
-    let out = restore::restore_json(&table(), Wire::OpenAi, raw).unwrap();
-    assert!(out.contains(r#"甲\"乙"#) && !out.contains("PERS"), "{out}");
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_raw(raw, "application/json"))
+        .mount(&rig.ext)
+        .await;
+    let mut body = chat(NAME);
+    body["stream"] = json!(true);
+    let reply = rig.send(CHAT, &OUT, &body).await;
+    reply.assert_privacy("redacted", None, "1");
+    assert!(reply.text.contains(NAME), "{}", reply.text);
+    assert!(!reply.text.contains("PERS"), "{}", reply.text);
+}
+
+#[tokio::test]
+async fn a_restored_reply_holds_the_proxy_permit_until_the_client_is_done() {
+    for stream in [false, true] {
+        let rig = Rig::new(EgressMode::Redact, &["ext"]).await;
+        let all = rig.state.proxy.available_permits_for_test();
+        let mut body = chat(NAME);
+        body["stream"] = json!(stream);
+        let response = rig.app().oneshot(request(CHAT, &OUT, &body)).await.unwrap();
+        let mut data = response.into_body().into_data_stream();
+        let first = futures_util::StreamExt::next(&mut data)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(data);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            rig.state.proxy.available_permits_for_test(),
+            all - 1,
+            "{stream}"
+        );
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            rig.state.proxy.available_permits_for_test(),
+            all,
+            "{stream}"
+        );
+    }
 }
 
 #[test]
@@ -1334,6 +1376,8 @@ fn schemas_and_tool_arguments_are_not_attachments_but_their_data_urls_are() {
         json!({"tools": [{"function": {"parameters": {"default": data_url}}}]}),
         json!({"messages": [{"content": [{"type": "tool_use", "input": {"file": data_url}}]}]}),
         json!({"arguments": json!({"file": data_url}).to_string()}),
+        json!({"arguments": json!({"a": [{"type": "base64", "data": "iVBORw0KGgo="}]}).to_string()}),
+        json!({"messages": [{"content": [{"type": "tool_use", "input": {"img": {"source": {"type": "base64", "data": "iVBORw0KGgo="}}}}]}]}),
         json!({"messages": [{"content": [{"type": "input_audio", "input_audio": {}}]}]}),
         json!({"messages": [{"content": [{"type": "mystery"}]}]}),
         json!({"messages": [{"content": [{"type": "tool_result", "content": [{"type": "image"}]}]}]}),

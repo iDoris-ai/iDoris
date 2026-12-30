@@ -27,37 +27,41 @@ pub(crate) enum Wire {
 }
 
 /// 非流式回复。只改字符串，数字和其余字节不动。
-pub(super) async fn buffered(
-    table: Arc<RestoreTable>,
-    wire: Wire,
-    body: Body,
-) -> Result<String, ()> {
+pub(super) async fn buffered(table: Arc<RestoreTable>, wire: Wire, body: Body) -> Result<Body, ()> {
     let bytes = axum::body::to_bytes(body, usize::MAX)
         .await
         .map_err(|_| ())?;
     let size = bytes.len();
-    off_worker(size, move || {
+    let source = bytes.clone();
+    let restored = off_worker(size, move || {
         let raw = std::str::from_utf8(&bytes).map_err(|_| ())?;
         restore_json(&table, wire, raw).map_err(|_| ())
     })
-    .await?
+    .await??;
+    Ok(Body::from(owned(restored.into_bytes(), source)))
 }
 
-pub(super) fn restore_json(
-    table: &Arc<RestoreTable>,
-    wire: Wire,
-    raw: &str,
-) -> Result<String, RestoreError> {
+/// 回填后的内容，连同它的来源：代理的并发许可挂在来源上，要等客户端收完才能放。
+struct Restored {
+    bytes: Vec<u8>,
+    _source: Bytes,
+}
+
+impl AsRef<[u8]> for Restored {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn owned(bytes: Vec<u8>, source: Bytes) -> Bytes {
+    Bytes::from_owner(Restored {
+        bytes,
+        _source: source,
+    })
+}
+
+fn restore_json(table: &Arc<RestoreTable>, wire: Wire, raw: &str) -> Result<String, RestoreError> {
     if serde_json::from_str::<Value>(raw).is_err() {
-        // 上游发的是 SSE、却没写对 Content-Type：占位符可能跨事件，照样逐事件回填。
-        if ["data:", "event:", ":"]
-            .iter()
-            .any(|field| raw.trim_start_matches('\u{feff}').starts_with(field))
-        {
-            let mut out = Vec::new();
-            SseRestorer::new(table.clone(), wire).push(raw.as_bytes(), true, &mut out)?;
-            return String::from_utf8(out).map_err(|_| RestoreError::MangledPlaceholder);
-        }
         return table.restore(raw, RestoreFormat::Text);
     }
     let rewritten = json_text::rewrite(raw, |token| {
@@ -99,13 +103,13 @@ pub(super) fn streamed(
             if restorer.push(&chunk, ended, &mut out).is_err() {
                 failed.store(true, Ordering::Release);
                 out.extend_from_slice(error_frame(wire).as_bytes());
-                return Some((Ok::<_, axum::Error>(Bytes::from(out)), None));
+                return Some((Ok::<_, axum::Error>(owned(out, chunk)), None));
             }
             if ended {
-                return (!out.is_empty()).then(|| (Ok(Bytes::from(out)), None));
+                return (!out.is_empty()).then(|| (Ok(owned(out, chunk)), None));
             }
             if !out.is_empty() {
-                return Some((Ok(Bytes::from(out)), Some((upstream, restorer, failed))));
+                return Some((Ok(owned(out, chunk)), Some((upstream, restorer, failed))));
             }
         }
     }))
@@ -170,6 +174,9 @@ impl SseRestorer {
     fn push(&mut self, chunk: &[u8], ended: bool, out: &mut Vec<u8>) -> Result<(), RestoreError> {
         self.buffer.extend_from_slice(chunk);
         while let Some(end) = self.event_end(ended) {
+            if end > MAX_EVENT_BYTES {
+                return Err(RestoreError::MangledPlaceholder);
+            }
             let event: Vec<u8> = self.buffer.drain(..end).collect();
             (self.line, self.searched) = (0, 0);
             self.event(&event, out)?;

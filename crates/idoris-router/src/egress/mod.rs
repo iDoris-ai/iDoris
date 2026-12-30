@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use idoris_contracts::common::{Capability, Complexity, PrivacyClass};
+use idoris_contracts::common::{Complexity, PrivacyClass};
 use idoris_contracts::inspect::{InspectAction, Sensitivity};
 use idoris_contracts::{ComponentCard, DeployMode, InspectResponse};
 use idoris_policy::inspect::redact::{RedactError, RestoreTable, redact_segments};
@@ -90,6 +90,7 @@ pub(crate) struct Egress {
     named: bool,
     /// 点名的请求按复杂任务选路；改回本机时还原成调用方声明的值。
     declared_complexity: Option<Complexity>,
+    local_role: Role,
     /// 正文里有占位符时才有。
     table: Option<Arc<RestoreTable>>,
 }
@@ -108,13 +109,15 @@ struct Seen {
     kinds: BTreeMap<String, u64>,
 }
 
-/// 鉴权之后、任何选路之前调用。拿走原始正文。
+/// 鉴权之后、任何选路之前调用。拿走原始正文。`local_role` 是点名外部模型却改本机时，这个入口用的本机角色。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit(
     state: &AppState,
     headers: &HeaderMap,
     parsed: &mut ParsedProfile,
     record_id: &str,
     wire: Wire,
+    local_role: Role,
     mut body: Value,
     raw_len: usize,
 ) -> Admitted {
@@ -164,6 +167,7 @@ pub(crate) async fn admit(
         allowed: None,
         named: false,
         declared_complexity: parsed.task.complexity,
+        local_role,
         table: None,
     };
     let named = named_externals(state, &body);
@@ -206,7 +210,7 @@ pub(crate) async fn admit(
         Some(Verdict::Local(reason)) => {
             egress.audit.reason = Some(reason);
             if named.is_some() {
-                use_local_model(parsed, &mut body);
+                use_local_model(parsed, &mut body, local_role);
             }
         }
         Some(Verdict::Verbatim) => {
@@ -389,15 +393,7 @@ fn named_externals(state: &AppState, body: &Value) -> Option<BTreeSet<String>> {
 }
 
 /// 点名外部模型的请求改本机：换成本机对应角色的模型，外部模型名不发给本机引擎。
-fn use_local_model(parsed: &mut ParsedProfile, body: &mut Value) {
-    let capabilities = parsed.task.capabilities.as_deref().unwrap_or_default();
-    let role = if capabilities.contains(&Capability::Embedding) {
-        Role::Embed
-    } else if capabilities.contains(&Capability::Rerank) {
-        Role::Rerank
-    } else {
-        Role::Daily
-    };
+fn use_local_model(parsed: &mut ParsedProfile, body: &mut Value, role: Role) {
     parsed.role = Some(role);
     body["model"] = Value::from(format!("idoris/{}", role.as_str()));
 }
@@ -485,7 +481,7 @@ impl Egress {
             self.named = false;
             parsed.task.privacy = Some(PrivacyClass::LocalOnly);
             parsed.task.complexity = self.declared_complexity;
-            use_local_model(parsed, body);
+            use_local_model(parsed, body, self.local_role);
         }
     }
 
@@ -525,7 +521,8 @@ impl Egress {
         } = self;
         let (mut parts, mut body) = response.into_parts();
         audit.write_headers(&mut parts.headers);
-        let streamed = is_event_stream(&parts.headers);
+        let streamed =
+            parts.extensions.get::<Streamed>().is_some() || is_event_stream(&parts.headers);
         let failed = Arc::new(AtomicBool::new(false));
         if let Some(table) = table {
             parts.headers.remove(header::CONTENT_LENGTH);
@@ -533,7 +530,7 @@ impl Egress {
                 body = restore::streamed(table, wire, body, failed.clone());
             } else {
                 body = match restore::buffered(table, wire, body).await {
-                    Ok(restored) => Body::from(restored),
+                    Ok(restored) => restored,
                     Err(()) => {
                         audit.reason = Some(restore::RESTORE_FAILED);
                         parts.status = StatusCode::BAD_GATEWAY;
@@ -565,6 +562,10 @@ impl Egress {
         Response::from_parts(parts, body)
     }
 }
+
+/// 代理按流转发的响应。上游的 Content-Type 可能标错，不能只看它。
+#[derive(Clone, Copy)]
+pub(crate) struct Streamed;
 
 /// 收尾：写过策略的统一回填、加头、写审计，其余原样返回。
 pub(crate) async fn finish(egress: Option<Egress>, response: Response) -> Response {

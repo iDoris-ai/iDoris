@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 
 use idoris_policy::inspect::Segment;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::json_text::{self, Kind};
 use crate::inspect::{
@@ -114,6 +114,8 @@ fn walk(value: &mut Value, key: &str, place: Place, opaque: &mut bool, edit: &mu
                     || kind_in(MEDIA_TYPE_NAMES)
                     || (place.direct && !kind_in(READABLE_PART_TYPES));
             }
+            // 工具参数里真的带了附件内容（`source: {type: base64, data}`），和参数恰好叫这个名字不同。
+            *opaque |= is_base64_source(map);
             let tool_call = !place.data && kind_in(TOOL_CALL_PART_TYPES);
             for (key, item) in map.iter_mut() {
                 edit(key, false);
@@ -133,6 +135,7 @@ fn walk(value: &mut Value, key: &str, place: Place, opaque: &mut bool, edit: &mu
 
 /// 工具参数是 JSON 文本：按解码后的内容切片段，没有替换就保留原字符串。
 fn walk_arguments(raw: &str, opaque: &mut bool, edit: &mut Edit<'_>) -> Option<String> {
+    *opaque |= serde_json::from_str(raw).is_ok_and(|value| has_base64_source(&value));
     let rewritten = json_text::rewrite::<Infallible>(raw, |token| {
         *opaque |= is_data_url(token.text);
         Ok(edit(token.text, token.kind == Kind::Text))
@@ -140,6 +143,19 @@ fn walk_arguments(raw: &str, opaque: &mut bool, edit: &mut Edit<'_>) -> Option<S
     match rewritten {
         Ok(new) => new,
         Err(never) => match never {},
+    }
+}
+
+fn is_base64_source(map: &Map<String, Value>) -> bool {
+    map.get("type").and_then(Value::as_str) == Some("base64")
+        && map.get("data").is_some_and(Value::is_string)
+}
+
+fn has_base64_source(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => is_base64_source(map) || map.values().any(has_base64_source),
+        Value::Array(items) => items.iter().any(has_base64_source),
+        _ => false,
     }
 }
 
