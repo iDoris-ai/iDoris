@@ -152,6 +152,7 @@ impl RestoreTable {
             origins: Vec::new(),
             after_word: false,
             escape: 0,
+            code: 0,
             held: String::new(),
             released: 0,
             hold_from: None,
@@ -513,6 +514,8 @@ pub struct StreamRestorer {
     /// JSON escape progress: 0 outside, 5 after the backslash, then the number
     /// of `\uXXXX` digits left.
     escape: u8,
+    /// Value of the `\uXXXX` digits seen so far.
+    code: u32,
     /// Output accepted but not yet released.
     held: String,
     /// Bytes already released, i.e. the output position of `held`.
@@ -628,7 +631,10 @@ impl StreamRestorer {
             self.held.push(c);
             let folded = match self.format {
                 RestoreFormat::Text => fold_width(c),
-                RestoreFormat::JsonString => fold_width(self.collapse_escape(c)),
+                RestoreFormat::JsonString => match self.unescape(c) {
+                    Some(c) => fold_width(c),
+                    None => continue,
+                },
             };
             let word = folded.is_ascii_alphanumeric();
             if word {
@@ -654,16 +660,24 @@ impl StreamRestorer {
         self.hold_from = None;
     }
 
-    /// A JSON escape is not part of a word: report its characters as separators,
-    /// and `\n` / `\r` as the line break they stand for.
-    fn collapse_escape(&mut self, c: char) -> char {
+    /// The character the JSON text stands for: `None` while an escape is still
+    /// incomplete. Of the short escapes only `\n` / `\r` matter (line breaks);
+    /// the others, and half a surrogate pair, are mere separators.
+    fn unescape(&mut self, c: char) -> Option<char> {
         let (escape, seen) = match (self.escape, c) {
-            (0, '\\') => (5, ' '),
-            (0, _) => (0, c),
-            (5, 'n' | 'r') => (0, '\n'),
-            (5, 'u') => (4, ' '),
-            (5, _) => (0, ' '),
-            (left, _) => (left - 1, ' '),
+            (0, '\\') => (5, None),
+            (0, _) => (0, Some(c)),
+            (5, 'u') => {
+                self.code = 0;
+                (4, None)
+            }
+            (5, 'n' | 'r') => (0, Some('\n')),
+            (5, _) => (0, Some(' ')),
+            (left, _) => {
+                self.code = self.code * 16 + c.to_digit(16).unwrap_or(0);
+                let decoded = char::from_u32(self.code).unwrap_or(' ');
+                (left - 1, (left == 1).then_some(decoded))
+            }
         };
         self.escape = escape;
         seen

@@ -658,6 +658,13 @@ fn json_escapes_are_boundaries_not_word_characters() {
         (r#"{"a":"\u738bPERSON 1"}"#, false),
         (r#"{"a":"\tperson_1"}"#, false),
         (r#"{"a":"[ORG_1]\nPERSON 1"}"#, false),
+        // `\uXXXX` counts as the character it stands for.
+        (r#"{"a":"\u005bPERSON_1\u005D"}"#, false),
+        (r#"{"a":"[PERSON_\u0031]"}"#, false),
+        (r#"{"a":"\u0050ERSON_1"}"#, false),
+        (r#"{"a":"cyb\u006Frg 1"}"#, true),
+        (r#"{"a":"who.org\u000a1. foo"}"#, true),
+        (r#"{"a":"\ud83c\udf0a [NOTE] \u738b"}"#, true),
     ] {
         let ends: Vec<_> = (0..=arguments.len()).collect();
         for &a in &ends {
