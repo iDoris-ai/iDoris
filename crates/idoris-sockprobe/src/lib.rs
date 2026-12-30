@@ -465,10 +465,10 @@ for line in sys.stdin:
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready.exists() {
             assert_alive(&mut child, "while waiting for the fixture to start");
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the fixture never wrote its ready marker"
-            );
+            if std::time::Instant::now() >= deadline {
+                kill(child);
+                panic!("the fixture never wrote its ready marker");
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         child
