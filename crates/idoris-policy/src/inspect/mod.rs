@@ -414,7 +414,10 @@ fn inspect_with_status(input: &str, ctx: &InspectCtx) -> (InspectResponse, ScanS
         return (response, ScanStatus::InputTooLarge);
     }
     let units: Vec<u16> = input.encode_utf16().collect();
-    let hits = scan_all_views(&units, l0::scan);
+    let mut hits = scan_all_views(&units, l0::scan);
+    // 转义只按原文解一次：`skip_short_escape_digits` 会删掉 `\u` 后的几位数字，对那种视图再解会拼出原文没有的字符。
+    decode::scan_textual_escapes(&units, &mut hits);
+    sort_dedup_hits(&mut hits);
     // This ASCII data-URL rule blocks opaque payloads the scanner cannot inspect.
     // Keep the real scanner findings and their original UTF-16 spans.
     let opaque = contains_base64_data_url(input);
@@ -597,6 +600,11 @@ fn scan_all_views(units: &[u16], scan: fn(&[u16]) -> Vec<Hit>) -> Vec<Hit> {
             hits.extend(drop_folded_malformed_hkid(scan_view(&view, scan), units));
         }
     }
+    sort_dedup_hits(&mut hits);
+    hits
+}
+
+fn sort_dedup_hits(hits: &mut Vec<Hit>) {
     hits.sort_by_key(|hit| {
         (
             hit.start,
@@ -606,7 +614,6 @@ fn scan_all_views(units: &[u16], scan: fn(&[u16]) -> Vec<Hit>) -> Vec<Hit> {
         )
     });
     hits.dedup_by_key(|hit| (hit.kind, hit.start, hit.length));
-    hits
 }
 
 fn scan_view(normalized: &normalize::Normalized, scan: fn(&[u16]) -> Vec<Hit>) -> Vec<Hit> {

@@ -178,14 +178,17 @@ fn hkid_valid(body: &[u8], check: u8) -> bool {
 }
 
 /// 省级简称 + 发牌机关字母 + 可选 `·`/空格 + 5 位（普通）或 6 位（新能源）。
+/// 字母大小写都认，`I`/`O` 仍排除；命中区间是原文里的 UTF-16 位置。
 fn scan_plates(units: &[u16], hits: &mut Vec<Hit>) {
     let plate_char = |u: u16| {
-        u < 0x80
-            && (u as u8).is_ascii_alphanumeric()
-            && !matches!(u as u8, b'I' | b'O')
-            && !(u as u8).is_ascii_lowercase()
+        let Ok(byte) = u8::try_from(u) else {
+            return false;
+        };
+        byte.is_ascii_alphanumeric() && !matches!(byte.to_ascii_uppercase(), b'I' | b'O')
     };
     for (i, &u) in units.iter().enumerate() {
+        #[cfg(test)]
+        PLATE_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
         if !PLATE_PROVINCES.encode_utf16().any(|p| p == u) {
             continue;
         }
@@ -204,6 +207,8 @@ fn scan_plates(units: &[u16], hits: &mut Vec<Hit>) {
         }
         let tail_start = j;
         while j < units.len() && plate_char(units[j]) {
+            #[cfg(test)]
+            PLATE_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
             j += 1;
         }
         let tail = &units[tail_start..j];
@@ -220,6 +225,21 @@ fn scan_plates(units: &[u16], hits: &mut Vec<Hit>) {
             });
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLATE_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_plate_visits() {
+    PLATE_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn plate_visits() -> u64 {
+    PLATE_VISITS.with(std::cell::Cell::get)
 }
 
 /// ASCII `local@domain.tld`：本地部分 `[A-Za-z0-9._%+-]+`，域名至少一个点、
