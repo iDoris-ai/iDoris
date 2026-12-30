@@ -256,6 +256,17 @@ pub fn build_admin_app_with_engines(
     token: SharedAdminToken,
     engines: Option<Arc<EngineManager>>,
 ) -> Router {
+    // 云形态的请求不经过 `egress`：能存下策略却不执行，比没有这个接口更糟，所以不挂。
+    let privacy = if state.cloud.is_some() || state.cloud_ingress.is_some() {
+        Router::new()
+    } else {
+        Router::new()
+            .route(
+                "/privacy/policy",
+                get(admin_get_privacy_policy).put(admin_put_privacy_policy),
+            )
+            .route("/privacy/audit", get(admin_get_privacy_audit))
+    };
     let state = AdminHttpState {
         app: Arc::new(state),
         token,
@@ -267,11 +278,7 @@ pub fn build_admin_app_with_engines(
         .route("/models", get(admin_models))
         .route("/roles", get(admin_roles))
         .route("/roles/{role}", put(admin_switch_role))
-        .route(
-            "/privacy/policy",
-            get(admin_get_privacy_policy).put(admin_put_privacy_policy),
-        )
-        .route("/privacy/audit", get(admin_get_privacy_audit))
+        .merge(privacy)
         .route("/runtimes", get(admin_runtimes))
         .route("/upstreams", get(upstreams::list))
         .route("/upstreams/{id}/start", post(upstreams::start))

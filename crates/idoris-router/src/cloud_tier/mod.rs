@@ -964,6 +964,12 @@ pub(crate) async fn fallback(
             original
         }
         Err(failure) => {
+            // 连接没建立起来，正文也就没有离开本机。
+            if matches!(failure, forward::CloudFailure::Unreachable)
+                && let (Some(egress), Some(before)) = (scope.egress, before)
+            {
+                egress.not_sent(before);
+            }
             let outcome = failure.outcome();
             let (status, reason, cloud_id) = match &failure {
                 forward::CloudFailure::Answered {
