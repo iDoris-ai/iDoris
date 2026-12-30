@@ -55,3 +55,8 @@ pub mod attempts;
 /// `X-iDoris-Record-Id` 的对应关系，加上云端报告的 token 用量；没有余额、没有额度、没有正文。
 /// 只有配置了云端档才会打开，默认不碰数据库文件。
 pub mod cloud_tier;
+
+/// 数据保护 PR-1：按租户的外发策略与隐私审计的持久化存储（SQLite）。
+/// 没写过策略时 `get_policy` 返回 `None`（请求行为与 v0.8.0 完全相同），库里的坏行返回 `Err`；
+/// 审计只记类别计数与原因码，不记原值。HTTP 接口与启动装配不在这里。
+pub mod privacy;
