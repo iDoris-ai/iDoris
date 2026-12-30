@@ -1,6 +1,6 @@
 # iDoris × Agent24 分工边界与接口数据规范
 
-> **文档修订 1.11（2026-12-30）**：新增 §2.15「数据保护」，只增不改：两个策略与审计管理接口、一个请求头、四个响应头和错误码 `restore_failed`。规则以 `docs/design/data-protection.md` 为准。另补常驻服务启动的两处：自动绑定嵌入模型（§2.14 第 9 条、§2.11.3），与仅供自动化测试的启动参数 `--test-isolated`（§2.14 第 1 条）。wire 版本号随下一次发版再升，本修订不改 `CONTRACT_VERSION`。
+> **文档修订 1.11（wire 1.7.0，2026-12-30；iDoris v0.8.1）**：新增 §2.15「数据保护」，只增不改：两个策略与审计管理接口、一个请求头、四个响应头和错误码 `restore_failed`。规则以 `docs/design/data-protection.md` 为准。另补常驻服务启动的两处：自动绑定嵌入模型（§2.14 第 9 条、§2.11.3），与仅供自动化测试的启动参数 `--test-isolated`（§2.14 第 1 条）。wire 契约升到 1.7.0，随 iDoris v0.8.1 生效。
 
 > **文档修订 1.10（wire 1.6.0，2026-12-30；iDoris v0.8.0）**：新增 §2.14「常驻服务启动（D1）」，只增不改：iDoris 作为 Agent24 通用「常驻服务」加载时的契约（依据设计文档 `docs/agent/plans/d1-resident-service.md`，与 Agent24 主会话定稿）。PR-A 含启动参数与 `data_dir`、启动密钥、单端口、就绪与退出（含父进程检查）、内存预算、旧状态导入与发布锁片段；PR-B 增补 §2.14 第 8、9 条：`PUT /admin/api/v1/roles/{role}` 改日常/深度模型、`GET /admin/api/v1/roles` 返回每个角色当前绑定、首次自动配置。wire 契约升到 1.6.0：`CONTRACT_VERSION` 随 PR-B 升为 `1.6.0`（Rust、TS 与 conformance 三处一致），新增 `reason_code` 取值 `role_switch_in_progress`（409）与 `role_persist_failed`（500）。随 iDoris v0.8.0 生效。不改变任何已冻结条款。
 
@@ -59,7 +59,7 @@
 
 | 标识 | 含义与基线 |
 |---|---|
-| 文档修订 `1.11`（2026-12-30） | 新增 §2.15 数据保护，随下一次发版生效（头部修订 1.11） |
+| 文档修订 `1.11`（2026-12-30） | 对应 wire `1.7.0`（iDoris v0.8.1）：新增 §2.15 数据保护；常驻启动自动绑定嵌入模型、`--test-isolated`；发布锁片段补就绪字段（头部修订 1.11） |
 | 文档修订 `1.10`（2026-12-30） | 对应 wire `1.6.0`（iDoris v0.8.0）：新增 §2.14 常驻服务启动、`PUT /admin/api/v1/roles/{role}` 与 `GET roles` 的 `bound_model`（头部修订 1.10） |
 | 文档修订 `1.9`（2026-12-28） | 文字修订，对应 wire `1.5.0`（iDoris v0.7.3）：`upstreams[].reason` 新增 `engine_verify_timeout`；门控到点放弃的引擎改为后台低频重试（头部修订 1.9） |
 | 文档修订 `1.7`（2026-11-22） | 文字修订；不是服务 wire version。只改状态说法并记录 chat 放行口径（头部修订 1.7），不改契约内容 |
@@ -986,7 +986,7 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的契约，iDoris v0.8.0
 
 6. **旧状态导入（PR-A）**：新路径启动时，`<data_dir>` 里既没有 `idoris.sqlite3` 也没有 `components/`，并且旧根目录 `$HOME/Library/Application Support/Agent24/idoris` 存在，则导入旧状态。导入的内容：`data/idoris.sqlite3` 用 `VACUUM INTO` 拷成 `<data_dir>/idoris.sqlite3`（源库以只读方式打开，WAL 一并包含进来）；`installation.json` 里 `components_dir` 指向的那一代组件卡目录整目录拷到 `<data_dir>/components/`，其他代不拷；`data/cloud-tier/device.json`（如果有）拷到 `<data_dir>/cloud-tier/device.json`，权限 0600，目录 0700。不拷所有 `*.lock`、`run/`、`state/`（引擎所有权记录、加载围栏、omlx-base），以及 Agent24 自己的 consents、transactions、operations.json。旧目录不删。导入在打开数据库之前同步完成，只是本地拷贝；导入失败不影响启动：写一行日志，当作空目录继续启动。拷贝先写到同级临时目录，完成后 rename 到位，所以导入到一半中断也不会留下半成品，下次启动会重试。
 
-7. **发布**：发布说明附上锁片段，Agent24 照抄：`contract: {name:"idoris", major:1, min_minor:6, tested:"1.6.0"}`、`run: {form:"resident", args:["serve","--port","{port}","--data-dir","{data_dir}","--launch-secret-stdin"], ready_http_path:"/health", secret:"stdin"}`、`start:"background"`、`stop_grace_ms:20000`。`provides` 保留 `model-gateway`，`files` 不变。
+7. **发布**：发布说明附上锁片段，Agent24 照抄：`contract: {name:"idoris", major:1, min_minor:6, tested:"1.7.0"}`、`run: {form:"resident", args:["serve","--port","{port}","--data-dir","{data_dir}","--launch-secret-stdin"], ready_http_path:"/health", ready_flag:"ready", ready_reasons:["daily_unbound_reason","phase"], secret:"stdin"}`、`start:"background"`、`stop_grace_ms:20000`。`provides` 保留 `model-gateway`，`files` 不变。
 
 8. **改日常/深度模型（PR-B）**：`PUT /admin/api/v1/roles/{role}`，`role` 只能是 `daily` 或 `deep`，鉴权同其余 Admin 路由（启动密钥，见上第 2 条）。请求体：`{"model":"<oMLX 模型 id>"}`。执行顺序：先校验模型 id 并确认已安装；再用 Supervisor 加载新模型；加载成功后才切换内存里的绑定（`Arc<RwLock<..>>`，数据面与 Admin 共用一份），然后写回 `<data_dir>/components/omlx.yaml`；返回 200：`{"role","model","previous","already_loaded","load_ms"}`。失败一律不改绑定，相当于仍在原模型上：
 
@@ -1006,9 +1006,9 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的契约，iDoris v0.8.0
 
    **自动绑定嵌入模型**：只认 `bge-m3-mlx-fp16`（Agent24 的向量库按它建），没装好就保持未绑定，不改绑别的嵌入模型，也不下载。每次启动在首次自动配置之后、读卡之前同步检查：组件目录里有 iDoris 托管的 oMLX 卡（刚写好的或以前就有的）、没有任何卡绑定 `embed`、`omlx-embed.yaml` 不存在、模型已装好（下载到一半的不算）时，新增伴生卡 `omlx-embed.yaml`（§2.3，endpoint 与主卡相同）并绑定 `embed`；只新增这一个文件，主卡与其他文件不变。没有托管卡的目录不动。与 `daily` 绑没绑上互不影响；写不成只记一行日志，照常启动；组件目录正被别的 `idoris setup` 锁着时不等待，这次跳过。模型是后来才装好的，下次启动时绑上。绑定结果看 `GET /admin/api/v1/roles` 里 `embed` 的 `bound_model`：绑了是模型 id，没绑是 `null`。
 
-### 2.15 数据保护（修订 1.11，随下一次发版生效）
+### 2.15 数据保护（修订 1.11，wire 1.7.0）
 
-规则、取值和原因码的唯一来源是[数据保护设计](../design/data-protection.md) §3、§8，这里只列接口。**从没写过策略时，以下各项都不生效，行为与 v0.8.0 相同。**
+规则、取值和原因码的唯一来源是[数据保护设计](../design/data-protection.md) §3、§8，这里只列接口。**从没写过策略时，以下各项都不生效，行为与 v0.8.0 相同**（规则检测本身的补漏除外，见 v0.8.1 发布说明）。
 
 | 接口 | 说明 |
 |---|---|
