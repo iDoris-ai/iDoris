@@ -100,6 +100,7 @@
 1. **模型只能多标，不能少标。** L1 说「没问题」不构成放行理由。
 2. **脱不干净就不发。** 不放「替换了一部分」的文本。
 3. **对照表只在 iDoris 内存里。** 不落盘、不进日志、不回给调用方。
+   - **本机引擎的提示词缓存在这条之外**（2026-12-30 查 oMLX 0.8.9 的源码和缓存文件）：oMLX 默认把本机推理的 KV 状态写进 base 目录下的 `cache/`，保留到容量上限为止。文件里是张量、模型名和内容哈希，没有原文和 token；但 KV 状态理论上能反推出部分内容，按敏感数据对待。iDoris 托管的引擎用自己的 base（`<状态目录>/omlx-base`，权限 0700），缓存不离开本机，也不会发给外部模型。
 4. **无法脱敏的内容不外发。** 图片、音频、附件按本机处理。
 5. **回填不猜。** 占位符被改写或凭空出现就报错，不返回半成品。
 6. **只能收紧。** 任何一步都不能把 `local_only` 放宽。任何一步失败（包括策略读不出来）都改本机。
@@ -128,7 +129,7 @@
    - `x-idoris-privacy-reason`：只在需要外部模型的 `any` 请求被改本机时出现，取值见下表。不需要外部模型、本来就由本机完成的，不带这个头。
    - `X-iDoris-Redacted`：占位符个数，外发前就确定。
 4. **回填失败**：非流式 502，`error.type` 与 `error.reason_code` 都是 `restore_failed`。流式发一个 SSE 错误事件后结束，不发 `[DONE]`。不自动重试；Agent24 收到后不执行任何工具。
-5. **审计** `GET /admin/api/v1/privacy/audit?after=<id>&limit=<n>`：`id` 单调递增作游标，`limit` 默认 100、上限 1000。每条 `{id, ts, request_id, destination, kinds:{person:2}, outcome, reason}`，`request_id` 与响应头 `x-idoris-request-id` 相同，不含原值。
+5. **审计** `GET /admin/api/v1/privacy/audit?after=<id>&limit=<n>`：`id` 单调递增作游标，`limit` 默认 100、上限 1000。每条 `{id, ts, request_id, destination, kinds:{person:2}, outcome, reason}`，`request_id` 与响应头 `x-idoris-request-id` 相同，不含原值。写过策略后，每个 `any` 请求的响应都带这个头：调用方给了可用的 `X-iDoris-Request-Id` 就原样返回，没给就由 iDoris 生成。
    - **策略和审计接口的租户**：个人形态固定作用于本机默认租户，不带 `X-iDoris-Tenant`；带了返回 400 `tenant_not_allowed`，不忽略，免得调用方误以为生效。多租户部署必须带，缺了或不合法返回 400 `tenant_missing`，不猜默认租户。只约束这三个管理接口；数据面在个人形态下仍照旧忽略这个头。
 6. **`/v1/inspect`**：策略为 `redact` 时可以回答 REDACT，并附占位符预览。
 
@@ -155,8 +156,9 @@
 |---|---|---|
 | 隐私分级路由 | 已上线 | `crates/idoris-policy/src/privacy.rs` |
 | L0 规则检测 | 已上线 | `crates/idoris-policy/src/inspect/`、`crates/idoris-router/src/inspect.rs` |
-| 可逆脱敏引擎 | 有代码和测试，未接入请求路径 | `crates/idoris-policy/src/inspect/redact.rs` |
-| L1、策略、审计、新响应头 | 待开发 | — |
+| 可逆脱敏引擎 | PR-1 已接入请求路径 | `crates/idoris-policy/src/inspect/redact.rs`、`crates/idoris-router/src/egress/` |
+| 策略、审计、新响应头 | PR-1 | `crates/idoris-tenancy/src/privacy/`、`crates/idoris-router/src/privacy_admin.rs` |
+| L1 | 待开发（PR-2）；上线前，写过策略的请求凡需外发一律按 `semantic_check_unavailable` 改本机 | — |
 | Agent24 一侧 | 未开始，排期由 jason 定；现在从不发送 `X-iDoris-Privacy`，模型调用全在本机 | Agent24 `docs/adr/ADR-K1-02-*` |
 
 - **PR-1**：策略存储与接口；请求路径接入脱敏与回填；原因码、响应头、审计。引擎要改四处，路由要改三处。引擎：
@@ -194,3 +196,4 @@
 - 2026-12-30 v1.0 补充说明（不改设计）：写明总开关和策略读取在第 4 步、本机不可用时的错误码、无人在场规则的适用条件。
 - 2026-12-30 v1.0 补充说明二：写明策略和审计接口怎么指定租户（§8），Agent24 已同意；个人形态带了租户头就拒绝，是 Agent24 的建议。
 - 2026-12-30 v1.0 补充说明三：写明去括号写法的判定边界（§5），以及「点名外部模型」和工具参数的处理（§3）。
+- 2026-12-30 v1.0 补充说明四：写明点名外部模型按哪条路由规则走、改本机时用哪个角色（§3），以及本机引擎提示词缓存的核实结果（§6）。

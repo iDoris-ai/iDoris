@@ -65,7 +65,7 @@ pub struct InspectCtx {
     pub declared: PrivacyClass,
     /// 租户策略是否允许这条请求出网。
     pub remote_allowed: bool,
-    /// 调用方是否显式同意可逆脱敏（docs/15 §1.3 REDACT 的前提）。
+    /// 管理员是否开启了脱敏外发（docs/design/data-protection.md §4，REDACT 的前提）。
     pub redact_consent: bool,
     /// 输入上限（UTF-16 code unit）。
     pub max_input_utf16: usize,
