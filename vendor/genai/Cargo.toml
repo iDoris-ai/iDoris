@@ -71,9 +71,6 @@ features = [
     "display",
 ]
 
-[dependencies.eventsource-stream]
-version = "0.2"
-
 [dependencies.futures]
 version = "0.3"
 

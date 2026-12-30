@@ -57,7 +57,7 @@ idoris serve --port <n> --data-dir <绝对路径> --launch-secret-stdin
 
 - `ready_http_path` 用 `/health`。端口一绑定就返回 200。引擎还没起来时，数据面返回 503 `idoris_starting`；Agent24 看到 `phase != "ready"` 就显示「准备中」。
 - 每 2 秒检查一次 `getppid()`。父进程变了（变成 1，或者和启动时记下的不一样），就走正常收尾退出，和收到 SIGTERM 时一样。
-- 收尾总期限仍是 16 秒，锁里写 `stop_grace_ms: 17000`。
+- 收尾总期限仍是 16 秒，锁里写 `stop_grace_ms: 20000`。
 
 ### 内存预算
 
@@ -111,7 +111,7 @@ idoris serve --port <n> --data-dir <绝对路径> --launch-secret-stdin
 
 ### 发布
 
-- 发布说明附上锁片段，Agent24 照抄：`run: {form:"resident", args:["serve","--port","{port}","--data-dir","{data_dir}","--launch-secret-stdin"], ready_http_path:"/health", secret:"stdin"}`、`start:"background"`、`stop_grace_ms:17000`。`provides` 保留 `model-gateway`，`files` 不变。
+- 发布说明附上锁片段，Agent24 照抄：`contract: {name:"idoris", major:1, min_minor:6, tested:"1.6.0"}`、`run: {form:"resident", args:["serve","--port","{port}","--data-dir","{data_dir}","--launch-secret-stdin"], ready_http_path:"/health", secret:"stdin"}`、`start:"background"`、`stop_grace_ms:20000`。`provides` 保留 `model-gateway`，`files` 不变。
 
 ## 拆分
 
