@@ -1064,6 +1064,7 @@ async fn run(mode: ServeMode, exit_deadline: &ExitDeadline) -> Result<u8, String
             remote_kill_switch,
         )),
         event_log: Some(persistent.event_log),
+        privacy_store: Some(persistent.privacy_store),
         health_state: health_state.clone(),
         ..AppState::default()
     };

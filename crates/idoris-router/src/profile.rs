@@ -241,6 +241,26 @@ fn parse_role(model: Option<&str>) -> Result<Option<Role>, ProfileError> {
     })
 }
 
+/// Tenant-mode data-plane tenant (`parse_profile`): exactly one usable
+/// `X-iDoris-Tenant` that is a valid event-log identifier. Absent, blank,
+/// non-UTF-8, repeated, or otherwise not a valid identifier is
+/// `tenant_missing`. Personal mode does not call this; it ignores the header.
+pub(crate) fn require_data_plane_tenant(headers: &HeaderMap) -> Result<String, ProfileError> {
+    match header_state(headers, "x-idoris-tenant") {
+        HeaderState::Present(s) if crate::event_identifier::valid(s) => Ok(s.to_string()),
+        HeaderState::Absent | HeaderState::Invalid => Err(ProfileError::new(
+            StatusCode::BAD_REQUEST,
+            "tenant_missing",
+            "deploy_mode=tenant requires a single, non-blank X-iDoris-Tenant; no default tenant fallback",
+        )),
+        HeaderState::Present(_) => Err(ProfileError::new(
+            StatusCode::BAD_REQUEST,
+            "tenant_missing",
+            "deploy_mode=tenant requires a valid Event Log tenant identifier",
+        )),
+    }
+}
+
 /// Builds the control-plane profile from headers + the parsed request
 /// body's `model` field. **Callers must have already rejected invalid JSON
 /// / a non-object body** — that ordering is enforced by the caller, not
@@ -272,26 +292,7 @@ pub fn parse_profile(
 
     let tenant_id = match deploy_mode {
         DeployMode::Personal => None,
-        DeployMode::Tenant => {
-            let tenant = match header_state(headers, "x-idoris-tenant") {
-                HeaderState::Present(s) if crate::event_identifier::valid(s) => s.to_string(),
-                HeaderState::Absent | HeaderState::Invalid => {
-                    return Err(ProfileError::new(
-                        StatusCode::BAD_REQUEST,
-                        "tenant_missing",
-                        "deploy_mode=tenant requires a single, non-blank X-iDoris-Tenant; no default tenant fallback",
-                    ));
-                }
-                HeaderState::Present(_) => {
-                    return Err(ProfileError::new(
-                        StatusCode::BAD_REQUEST,
-                        "tenant_missing",
-                        "deploy_mode=tenant requires a valid Event Log tenant identifier",
-                    ));
-                }
-            };
-            Some(tenant)
-        }
+        DeployMode::Tenant => Some(require_data_plane_tenant(headers)?),
     };
 
     Ok(ParsedProfile {

@@ -46,6 +46,8 @@ mod role_binding_tests;
 /// deferred until the dedicated loopback + session-token listener slice.
 pub mod admin;
 
+mod privacy_admin;
+
 /// Per-card runtime construction for lifecycle-managed providers.
 pub mod runtime;
 pub mod runtime_launch_config;
@@ -324,6 +326,11 @@ pub struct AppState {
     /// Persistent B6 Event Log capability. This slice only bootstraps and
     /// carries the handle; request event emission is wired separately.
     pub event_log: Option<Arc<idoris_tenancy::event_log::EventLogStore>>,
+    /// Privacy policy and audit on the same database file as `event_log`
+    /// (`docs/design/data-protection.md` §8). `None` means the store was not
+    /// opened (library tests only; startup always installs it). The admin API
+    /// then answers 503, never "unconfigured".
+    pub privacy_store: Option<Arc<idoris_tenancy::privacy::PrivacyStore>>,
     /// Best-effort audit persistence failures. Audit must not alter the HTTP
     /// result already produced by routing/backend execution.
     pub audit_failures: Arc<AtomicU64>,
@@ -410,6 +417,10 @@ impl std::fmt::Debug for AppState {
             )
             .field("event_log", &self.event_log.as_ref().map(|_| "configured"))
             .field(
+                "privacy_store",
+                &self.privacy_store.as_ref().map(|_| "configured"),
+            )
+            .field(
                 "virtual_key_authenticator",
                 &self
                     .virtual_key_authenticator
@@ -476,6 +487,7 @@ impl Default for AppState {
             dev_no_key_enabled: false,
             remote_kill_switch: Arc::new(AtomicBool::new(false)),
             event_log: None,
+            privacy_store: None,
             audit_failures: Arc::new(AtomicU64::new(0)),
             models_health: Arc::new(health::HealthTracker::default()),
             capabilities: None,
