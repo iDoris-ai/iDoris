@@ -386,6 +386,7 @@ async fn chat_open_breaker_without_dispatch_never_records_completed() {
             budget_reserved: None,
             dispatched: Some(&dispatched),
             completed: Some(&completed),
+            egress: None,
         };
         let response = if streaming {
             chat_via_proxy_stream(&state, &selected, &body, contexts).await
