@@ -126,6 +126,7 @@
    - `X-iDoris-Redacted`：占位符个数，外发前就确定。
 4. **回填失败**：非流式 502，`error.type` 与 `error.reason_code` 都是 `restore_failed`。流式发一个 SSE 错误事件后结束，不发 `[DONE]`。不自动重试；Agent24 收到后不执行任何工具。
 5. **审计** `GET /admin/api/v1/privacy/audit?after=<id>&limit=<n>`：`id` 单调递增作游标，`limit` 默认 100、上限 1000。每条 `{id, ts, request_id, destination, kinds:{person:2}, outcome, reason}`，`request_id` 与响应头 `x-idoris-request-id` 相同，不含原值。
+   - **策略和审计接口的租户**：个人形态固定作用于本机默认租户，不带 `X-iDoris-Tenant`；带了返回 400 `tenant_not_allowed`，不忽略，免得调用方误以为生效。多租户部署必须带，缺了或不合法返回 400 `tenant_missing`，不猜默认租户。只约束这三个管理接口；数据面在个人形态下仍照旧忽略这个头。
 6. **`/v1/inspect`**：策略为 `redact` 时可以回答 REDACT，并附占位符预览。
 
 改本机是正常完成（200），原因只写在响应头里：
@@ -188,3 +189,4 @@
 - 2026-12-30 v0.5 续：Agent24 接受新增各点，并提出：缺目的地头按 `no_allowed_destination` 改本机；无人在场的运行直接拒绝对外工具调用；内容类别由 iDoris 识别。均已并入。
 - 2026-12-30 v1.0：jason 定下 §10 两件事，定稿。
 - 2026-12-30 v1.0 补充说明（不改设计）：写明总开关和策略读取在第 4 步、本机不可用时的错误码、无人在场规则的适用条件。
+- 2026-12-30 v1.0 补充说明二：写明策略和审计接口怎么指定租户（§8），Agent24 已同意；个人形态带了租户头就拒绝，是 Agent24 的建议。
