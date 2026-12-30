@@ -373,6 +373,51 @@ fn require_lsof(test: &str) -> bool {
     false
 }
 
+/// 刚写好的脚本在 Linux 上偶尔 `ETXTBSY`（别的线程 fork 时，写端还没关）：重试的上限与每次的间隔。
+const SPAWN_BUSY_ATTEMPTS: u32 = 100;
+const SPAWN_BUSY_PAUSE: Duration = Duration::from_millis(10);
+
+/// [`OwnedEngine::spawn`] 的重试封装：只在返回 `Spawn(ExecutableFileBusy)` 时重试（至多 [`SPAWN_BUSY_ATTEMPTS`]
+/// 次，每次隔 [`SPAWN_BUSY_PAUSE`]，与仓库里另外几处同类写法一致），别的错误原样返回、不重试。
+/// 闭包每次被调用都重新构建拉起输入（`EngineLaunch` 不 `Clone`；失败发生在 spawn 那一步，之前的步骤幂等）。
+async fn spawn_retrying<T, F, Fut>(mut spawn: F) -> Result<T, EngineError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, EngineError>>,
+{
+    let mut attempt = 1;
+    loop {
+        match spawn().await {
+            Err(EngineError::Spawn(std::io::ErrorKind::ExecutableFileBusy))
+                if attempt < SPAWN_BUSY_ATTEMPTS =>
+            {
+                attempt += 1;
+                tokio::time::sleep(SPAWN_BUSY_PAUSE).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// 直接 `Command::spawn` 一个刚写好的脚本时的同款重试（口径见 [`spawn_retrying`]）。
+fn spawn_script_retrying(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    let mut attempt = 1;
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < SPAWN_BUSY_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(SPAWN_BUSY_PAUSE);
+            }
+            result => return result,
+        }
+    }
+}
+
 // ---- 进程观察（独立于被测代码：直接读 ps / kill） ----
 
 fn ps(args: &[&str]) -> String {
@@ -558,11 +603,13 @@ async fn sealed_engine(
     stop: StopOnExit,
     inspector: &Arc<TestInspector>,
 ) -> OwnedEngine {
-    let mut engine = OwnedEngine::spawn(
-        rig.launch(instance, &fake.exe, key, stop),
-        dyn_inspector(inspector),
-        LAUNCHED_BY,
-    )
+    let mut engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(instance, &fake.exe, key, stop),
+            dyn_inspector(inspector),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     rig.reap_on_drop(&engine);
@@ -587,11 +634,13 @@ async fn a_spawned_engine_is_recorded_ready_sealed_and_stopped_with_its_whole_gr
     let instance = rig.fake_instance(port);
     let store = instance.store();
 
-    let mut engine = OwnedEngine::spawn(
-        rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
-        dyn_inspector(&inspector),
-        LAUNCHED_BY,
-    )
+    let mut engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
+            dyn_inspector(&inspector),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
 
@@ -672,11 +721,13 @@ async fn a_spawned_engine_that_ignores_sigterm_is_killed_whole_with_its_forked_c
     let port = free_port();
     let fake = rig.fake("fake-server", Behavior::IgnoresTerm);
     let instance = rig.fake_instance(port);
-    let engine = OwnedEngine::spawn(
-        rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
-        dyn_inspector(&TestInspector::new(None)),
-        LAUNCHED_BY,
-    )
+    let engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
+            dyn_inspector(&TestInspector::new(None)),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     let (leader, child) = fake.pids();
@@ -701,11 +752,13 @@ async fn dropping_an_owned_engine_kills_its_whole_process_group() {
     let port = free_port();
     let fake = rig.fake("fake-server", Behavior::Obedient);
     let instance = rig.fake_instance(port);
-    let engine = OwnedEngine::spawn(
-        rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
-        dyn_inspector(&TestInspector::new(None)),
-        LAUNCHED_BY,
-    )
+    let engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
+            dyn_inspector(&TestInspector::new(None)),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     let (leader, child) = fake.pids();
@@ -750,11 +803,13 @@ async fn an_engine_that_dies_while_starting_is_reported_without_waiting_out_the_
     let port = free_port();
     let fake = rig.fake("fake-server", Behavior::CrashesSoon);
     let instance = rig.fake_instance(port);
-    let mut engine = OwnedEngine::spawn(
-        rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
-        dyn_inspector(&TestInspector::new(None)),
-        LAUNCHED_BY,
-    )
+    let mut engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
+            dyn_inspector(&TestInspector::new(None)),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     let started = Instant::now();
@@ -777,11 +832,13 @@ async fn an_engine_that_never_answers_times_out_with_the_last_probe_outcome() {
     let port = free_port(); // nothing listens here
     let fake = rig.fake("fake-server", Behavior::Obedient);
     let instance = rig.fake_instance(port);
-    let mut engine = OwnedEngine::spawn(
-        rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
-        dyn_inspector(&TestInspector::new(None)),
-        LAUNCHED_BY,
-    )
+    let mut engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
+            dyn_inspector(&TestInspector::new(None)),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     fake.wait_started();
@@ -840,11 +897,13 @@ async fn another_server_answering_on_the_port_is_not_mistaken_for_the_engine() {
     let port = http.address().port();
     let fake = rig.fake("fake-server", Behavior::Obedient);
     let instance = rig.fake_instance(port);
-    let mut engine = OwnedEngine::spawn(
-        rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
-        Arc::new(SystemInspector::new()),
-        LAUNCHED_BY,
-    )
+    let mut engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
+            Arc::new(SystemInspector::new()),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     fake.wait_started();
@@ -944,11 +1003,13 @@ async fn an_engine_killed_while_starting_is_found_unsealed_and_can_only_be_stopp
     let inspector = TestInspector::new(None);
     let instance = rig.fake_instance(port);
     // The previous iDoris spawned the engine and died before it became ready: no seal.
-    let engine = OwnedEngine::spawn(
-        rig.launch(&instance, &fake.exe, &key, StopOnExit::Never),
-        dyn_inspector(&inspector),
-        LAUNCHED_BY,
-    )
+    let engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &fake.exe, &key, StopOnExit::Never),
+            dyn_inspector(&inspector),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     rig.reap_on_drop(&engine);
@@ -1354,11 +1415,13 @@ async fn a_stale_record_is_replaced_when_a_new_engine_is_spawned() {
         .unwrap();
 
     let fake = rig.fake("fake-server", Behavior::Obedient);
-    let engine = OwnedEngine::spawn(
-        rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
-        dyn_inspector(&TestInspector::new(None)),
-        LAUNCHED_BY,
-    )
+    let engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &fake.exe, &key, StopOnExit::Owned),
+            dyn_inspector(&TestInspector::new(None)),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     let record = store.read().unwrap().unwrap();
@@ -1402,7 +1465,7 @@ async fn the_four_identity_items_are_each_required_against_real_ps_and_lsof() {
     let mut leader = std::process::Command::new(&exe);
     leader.env_clear();
     std::os::unix::process::CommandExt::process_group(&mut leader, 0);
-    let leader = KillOnDrop(leader.isolate_state().spawn().unwrap());
+    let leader = KillOnDrop(spawn_script_retrying(leader.isolate_state()).unwrap());
     let pid = leader.0.id();
     wait_until("the subject to listen", || started.exists());
     let record = OwnershipRecord {
@@ -1508,11 +1571,13 @@ async fn a_real_listening_engine_is_sealed_adopted_and_stopped_against_real_ps_a
     let exe = perl_listener(&rig, "fake-server", port, &started);
     let real: Arc<dyn ProcessInspector> = Arc::new(SystemInspector::new());
     let instance = rig.fake_instance(port);
-    let mut engine = OwnedEngine::spawn(
-        rig.launch(&instance, &exe, &key, StopOnExit::Never),
-        Arc::clone(&real),
-        LAUNCHED_BY,
-    )
+    let mut engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &exe, &key, StopOnExit::Never),
+            Arc::clone(&real),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     let pid = engine.pid() as i32;
@@ -1577,21 +1642,22 @@ async fn dump_launch(
             started.display()
         ),
     );
-    let launch = rig.launch_with(
-        instance,
-        &exe,
-        LaunchOpts {
-            key,
-            stop: StopOnExit::Owned,
-            budget,
-            parent_env,
-        },
-    );
-    let engine = OwnedEngine::spawn(
-        launch,
-        dyn_inspector(&TestInspector::new(None)),
-        LAUNCHED_BY,
-    )
+    let engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch_with(
+                instance,
+                &exe,
+                LaunchOpts {
+                    key,
+                    stop: StopOnExit::Owned,
+                    budget,
+                    parent_env: parent_env.clone(),
+                },
+            ),
+            dyn_inspector(&TestInspector::new(None)),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     wait_until("the engine to start", || started.exists());
@@ -1816,11 +1882,13 @@ async fn engine_output_lands_in_a_private_log_file_named_after_the_engine_kind()
     let launch = rig.launch(&instance, &exe, &key, StopOnExit::Owned);
     let log_path = launch.log().path().to_owned();
     assert_eq!(log_path, rig.logs_dir().join("fakeserve.log"));
-    let engine = OwnedEngine::spawn(
-        launch,
-        dyn_inspector(&TestInspector::new(None)),
-        LAUNCHED_BY,
-    )
+    let engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &exe, &key, StopOnExit::Owned),
+            dyn_inspector(&TestInspector::new(None)),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     wait_until("the fake engine to start", || started.exists());
@@ -1850,11 +1918,13 @@ async fn the_omlx_engine_runs_the_whole_lifecycle_through_its_own_readiness_prob
     let inspector = TestInspector::new(Some(port));
     let instance = rig.instance(Arc::new(rig.omlx_recipe()), port);
 
-    let mut engine = OwnedEngine::spawn(
-        rig.launch(&instance, &fake.exe, &key, StopOnExit::Never),
-        dyn_inspector(&inspector),
-        LAUNCHED_BY,
-    )
+    let mut engine = spawn_retrying(|| {
+        OwnedEngine::spawn(
+            rig.launch(&instance, &fake.exe, &key, StopOnExit::Never),
+            dyn_inspector(&inspector),
+            LAUNCHED_BY,
+        )
+    })
     .await
     .unwrap();
     rig.reap_on_drop(&engine);
@@ -1924,11 +1994,13 @@ async fn engines_of_different_kinds_and_two_of_one_kind_live_side_by_side() {
         (&fake, &fake_script, &fake_key),
         (&fake_too, &fake_too_script, &fake_too_key),
     ] {
-        let mut engine = OwnedEngine::spawn(
-            rig.launch(instance, &script.exe, key, StopOnExit::Owned),
-            Arc::clone(&inspector),
-            LAUNCHED_BY,
-        )
+        let mut engine = spawn_retrying(|| {
+            OwnedEngine::spawn(
+                rig.launch(instance, &script.exe, key, StopOnExit::Owned),
+                Arc::clone(&inspector),
+                LAUNCHED_BY,
+            )
+        })
         .await
         .unwrap();
         script.wait_started();
@@ -2171,4 +2243,66 @@ async fn a_timed_out_signature_check_is_retryable_and_passes_once_codesign_finis
     let error = discover_executable(&plan, None).await.unwrap_err();
     assert!(!error.is_verify_timeout(), "{error:?}");
     assert_eq!(error.reason_code(), "engine_not_found");
+}
+
+// ---------------------------------------------------------------------------------------------
+// spawn 重试辅助函数自己（ETXTBSY 只重试这一种错误）
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn spawn_retrying_retries_a_transient_busy_and_returns_the_success() {
+    let mut calls = 0;
+    let result = spawn_retrying(|| {
+        calls += 1;
+        let call = calls;
+        async move {
+            if call <= 3 {
+                Err(EngineError::Spawn(std::io::ErrorKind::ExecutableFileBusy))
+            } else {
+                Ok(call)
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, 4);
+    assert_eq!(calls, 4);
+}
+
+#[tokio::test]
+async fn spawn_retrying_does_not_retry_any_other_error() {
+    let mut calls = 0;
+    let error = spawn_retrying(|| {
+        calls += 1;
+        async move { Err::<(), EngineError>(EngineError::Spawn(std::io::ErrorKind::NotFound)) }
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, EngineError::Spawn(std::io::ErrorKind::NotFound)),
+        "{error:?}"
+    );
+    assert_eq!(calls, 1, "anything but ExecutableFileBusy fails at once");
+}
+
+#[tokio::test]
+async fn spawn_retrying_gives_up_after_the_attempt_bound() {
+    let mut calls = 0;
+    let error =
+        spawn_retrying(|| {
+            calls += 1;
+            async move {
+                Err::<(), EngineError>(EngineError::Spawn(std::io::ErrorKind::ExecutableFileBusy))
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            EngineError::Spawn(std::io::ErrorKind::ExecutableFileBusy)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(calls, SPAWN_BUSY_ATTEMPTS);
 }

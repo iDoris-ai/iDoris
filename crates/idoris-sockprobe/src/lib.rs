@@ -431,38 +431,58 @@ for line in sys.stdin:
         }
     }
 
-    /// Copy a long-running program to `to`. macOS: `/bin/sleep`. Linux: this test binary itself (run as the ignored `fixture_sleeper`
-    /// test), because a distribution's coreutils may be a multi-call binary that misbehaves when copied and renamed (uutils on Ubuntu 26.04).
+    /// Copy a long-running program to `to`: this test binary itself, run as the ignored `fixture_sleeper` test.
+    ///
+    /// Not a copy of a system binary, for two reasons seen in the field: a distribution's coreutils may be a
+    /// multi-call binary that misbehaves when copied and renamed (uutils on Ubuntu 26.04), and on a host that kills
+    /// copies of the platform's own signed binaries shortly after `exec` (one macOS host SIGKILLed every copy of
+    /// `/bin/sleep`, `/usr/bin/yes` and `/usr/bin/tail` within about half a second of spawn — renamed or not, from
+    /// any directory — while the originals and copies of this test binary lived) a copied system binary does not
+    /// stay alive long enough to read its identity from.
     fn copy_sleeper(to: &std::path::Path) {
-        #[cfg(target_os = "linux")]
         std::fs::copy(std::env::current_exe().unwrap(), to).unwrap();
-        #[cfg(not(target_os = "linux"))]
-        copy_of("/bin/sleep", to);
     }
 
+    /// Start the copy and wait until it is provably running it: the fixture writes a marker file as its first act,
+    /// and only then may the caller sample the identity — before that the child may still be running the parent's
+    /// image (a fork that has not `exec`ed yet) or be inside the `exec`, when no identity can be read. Returns the
+    /// child once the marker exists.
     fn spawn_sleep_from(path: &std::path::Path) -> Child {
-        let mut command = Command::new(path);
-        #[cfg(target_os = "linux")]
-        command.args([
-            "--exact",
-            "native_tests::fixture_sleeper",
-            "--ignored",
-            "--test-threads=1",
-        ]);
-        #[cfg(not(target_os = "linux"))]
-        command.arg("30");
-        command
+        let ready = path.with_extension("ready");
+        let mut child = Command::new(path)
+            .args([
+                "--exact",
+                "native_tests::fixture_sleeper",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("IDORIS_SOCKPROBE_FIXTURE_READY", &ready)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            assert_alive(&mut child, "while waiting for the fixture to start");
+            if std::time::Instant::now() >= deadline {
+                kill(child);
+                panic!("the fixture never wrote its ready marker");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child
     }
 
-    /// Not a test: the long-running process `spawn_sleep_from` starts on Linux.
+    /// Not a test: the long-running process `spawn_sleep_from` starts. It announces itself first (the marker file
+    /// named by `IDORIS_SOCKPROBE_FIXTURE_READY`, when the parent set one) so the parent knows the copy is really
+    /// running before it samples the identity.
     #[test]
     #[ignore = "fixture process for the identity tests, started by them"]
     fn fixture_sleeper() {
+        if let Some(ready) = std::env::var_os("IDORIS_SOCKPROBE_FIXTURE_READY") {
+            std::fs::write(ready, b"").expect("the fixture writes its ready marker");
+        }
         std::thread::sleep(std::time::Duration::from_secs(30));
     }
 
