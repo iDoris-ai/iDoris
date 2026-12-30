@@ -194,69 +194,39 @@ fn decode_percent(input: &[u16]) -> Option<MappedView> {
 /// 数字字符引用最多读这么多位。更长直接当非法，避免为找分号扫到输入末尾。
 const MAX_NUMERIC_DIGITS: usize = 8;
 
-/// 转义前后各留这么多个 unit（再放宽到整行）。跨行身份证最长约 70 个 unit，手机号看前后 64 个 unit 的提示词，都在这个范围内。
-const ESCAPE_CONTEXT: usize = 256;
-
 /// 解一层 `\uXXXX` 与 `&#NN;` / `&#xHH;`。没有任何标记时不分配解码视图。
 /// 有标记但没有合法转义时返回 `None`，调用方不得再扫解码文本。
-/// 视图里只留转义附近的行：别处没有变化，已经按原文扫过了，长文里夹一个转义不必整篇再扫一遍。
-/// 连续去掉的行用一个 NUL 顶替，免得前后两行被当成相邻。
+/// `\\` 是一个被转义的反斜杠，两个一起原样留下：`\\u0031` 解一层得到的是字面 `\u0031`，不是数字。
 fn decode_textual_escapes(input: &[u16]) -> Option<MappedView> {
     if !contains_escape_marker(input) {
         return None;
     }
-    let mut full = MappedView {
+    let mut view = MappedView {
         units: Vec::with_capacity(input.len()),
         origin: Vec::with_capacity(input.len()),
     };
-    // 转义在解码视图里的位置，递增。
-    let mut escapes = Vec::new();
+    let mut found = false;
     let mut i = 0;
     while i < input.len() {
         if let Some((ch, consumed)) = unicode_escape(input, i).or_else(|| html_numeric(input, i)) {
-            escapes.push(full.units.len());
-            push_decoded(&mut full, ch, i, i + consumed);
+            push_decoded(&mut view, ch, i, i + consumed);
+            found = true;
             i += consumed;
+            continue;
+        }
+        let backslash = u16::from(b'\\');
+        let literal = if input[i] == backslash && unit_at(input, i + 1) == Some(backslash) {
+            2
         } else {
-            full.units.push(input[i]);
-            full.origin.push((i, i + 1));
-            i += 1;
+            1
+        };
+        for at in i..i + literal {
+            view.units.push(input[at]);
+            view.origin.push((at, at + 1));
         }
+        i += literal;
     }
-    if escapes.is_empty() {
-        return None;
-    }
-    let mut view = MappedView {
-        units: Vec::new(),
-        origin: Vec::new(),
-    };
-    let mut next = 0;
-    let mut start = 0;
-    let mut dropped = false;
-    for line in full.units.split_inclusive(|&unit| unit == u16::from(b'\n')) {
-        let end = start + line.len();
-        // 跳过离这一行太远的转义；行是递增的，跳过的不会再用到。
-        while escapes
-            .get(next)
-            .is_some_and(|&at| at + ESCAPE_CONTEXT < start)
-        {
-            next += 1;
-        }
-        if escapes
-            .get(next)
-            .is_some_and(|&at| at < end + ESCAPE_CONTEXT)
-        {
-            view.units.extend_from_slice(line);
-            view.origin.extend_from_slice(&full.origin[start..end]);
-            dropped = false;
-        } else if !dropped {
-            view.units.push(0);
-            view.origin.push(full.origin[start]);
-            dropped = true;
-        }
-        start = end;
-    }
-    Some(view)
+    found.then_some(view)
 }
 
 fn contains_escape_marker(input: &[u16]) -> bool {

@@ -647,24 +647,42 @@ fn invalid_or_nested_escapes_do_not_invent_or_erase_hits() {
     );
 }
 
-/// 只重扫转义附近的行：位置仍是原文位置，跨行证件号不论转义在哪一行都认得出。
+/// 转义在哪一行、中间隔多少不可见字符，都不影响跨行规则；位置是原文位置。
 #[test]
-fn only_lines_near_escapes_are_rescanned() {
-    let phone = r"138\u0031\u0032345678";
+fn escapes_keep_multiline_context() {
     let far = "无关的一行\n".repeat(200);
-    let input = format!("🚗{far}甲 {phone} 乙\n{far}");
-    assert_single(&input, FindingKind::CnMobile, phone, Sensitivity::S2);
+    let ignorable = format!("\\u00311010519491{}\n231002X", "\u{200B}".repeat(300));
     for id in [
         "\\u00311010519491\n23100\\u0032X",
         "11010519491\n23100\\u0032X",
         "\\u00311010519491\n231002X",
         "1 \n 1 \n 0 \n 1 \n 0 \n 5 \n 1 \n 9 \n 4 \n 9 \n 1 \n 2 \n 3 \n 1 \n 0 \n 0 \n \\u0032X",
+        &ignorable,
     ] {
         assert_covers(&format!("{far}{id}\n{far}"), FindingKind::CnResidentId, id);
     }
-    // 中间去掉了很多行，两头不能被当成相邻。
-    let apart = format!("\\u00311010519491\n{far}23100\\u0032X");
-    assert_none(&apart, FindingKind::CnResidentId);
+    // 私钥块要一直盖到结尾标记。
+    let key = format!(
+        "-----BEGIN PRIV\\u0041TE KEY-----\n{}-----END PRIVATE KEY-----",
+        format!("{}\n", "Ab3d".repeat(16)).repeat(20)
+    );
+    assert_covers(&format!("{far}{key}"), FindingKind::PrivateKey, &key);
+    // 离得远的「电话」不能因为别处有转义就算成提示词。
+    let row = "138 123 45678";
+    let input = format!("\\u0061 电话\n{far}{row} \\u0061");
+    assert_none(&input, FindingKind::CnMobile);
+}
+
+/// 反斜杠自己被转义时，后面的 `u0031` 是字面文字；奇数个反斜杠时最后一个才起转义作用。
+#[test]
+fn an_escaped_backslash_does_not_start_an_escape() {
+    assert_none(r"\\u4eacA12345", FindingKind::CnLicensePlate);
+    assert_none(r"\\\\u4eacA12345", FindingKind::CnLicensePlate);
+    assert_covers(
+        r"\\\u4eacA12345",
+        FindingKind::CnLicensePlate,
+        r"\u4eacA12345",
+    );
 }
 
 /// `\u3000` 是全角空格。跳过短转义数字的视图会把它变成 `\u0061`，不能据此认出原文没有的字母。
