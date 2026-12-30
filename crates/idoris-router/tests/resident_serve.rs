@@ -88,6 +88,16 @@ fn seed_stored_key(data_dir: &Path) {
 }
 
 fn spawn(fixture: &Fixture, port: u16, decoy_port: u16) -> ChildGuard {
+    spawn_with(fixture, port, decoy_port, &[], SECRET)
+}
+
+fn spawn_with(
+    fixture: &Fixture,
+    port: u16,
+    decoy_port: u16,
+    extra: &[&str],
+    secret: &str,
+) -> ChildGuard {
     let mut command = Command::new(&fixture.exe);
     command
         .env_clear()
@@ -107,12 +117,13 @@ fn spawn(fixture: &Fixture, port: u16, decoy_port: u16) -> ChildGuard {
             fixture.data_dir.to_str().unwrap(),
             "--launch-secret-stdin",
         ])
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn_guarded().unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(format!("{SECRET}\n").as_bytes()).unwrap();
+    stdin.write_all(format!("{secret}\n").as_bytes()).unwrap();
     drop(stdin);
     child
 }
@@ -260,4 +271,207 @@ fn a_malformed_launch_secret_is_a_usage_error_without_echoing_it() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("--launch-secret-stdin"), "{stderr}");
     assert!(!stderr.contains(leaked), "{stderr}");
+}
+
+/// 首次配置写出的那种托管主卡，端口由测试给。
+fn write_managed_card(fixture: &Fixture, port: u16) -> PathBuf {
+    let components = fixture.data_dir.join("components");
+    fs::create_dir_all(&components).unwrap();
+    let mut card: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../../config/components/omlx.yaml")).unwrap();
+    card["endpoint"] = format!("http://127.0.0.1:{port}").into();
+    card["extensions"] = serde_json::json!({
+        "_degradation": "test",
+        "idoris_managed": {"engine": "omlx", "mode": "auto"},
+    });
+    fs::write(
+        components.join("omlx.yaml"),
+        serde_yaml::to_string(&card).unwrap(),
+    )
+    .unwrap();
+    components
+}
+
+fn install_embed_model(fixture: &Fixture) {
+    let dir = fixture.home.join(".omlx/models/bge-m3-mlx-fp16");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.json"), "{}").unwrap();
+    fs::write(dir.join("model.safetensors"), b"w").unwrap();
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn stop(child: ChildGuard) -> String {
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    stderr
+}
+
+async fn embed_binding(port: u16) -> serde_json::Value {
+    let roles: serde_json::Value = client()
+        .get(format!("http://127.0.0.1:{port}/admin/api/v1/roles"))
+        .bearer_auth(SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    roles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["role"] == "embed")
+        .unwrap()["bound_model"]
+        .clone()
+}
+
+/// 常驻启动会给已有的托管卡补上嵌入伴生卡。启动密钥故意给错：进程在拉起引擎之前就以用法错误退出，
+/// 所以本机装没装真的 oMLX 都不会被拉起。
+#[test]
+fn a_resident_start_adds_the_embed_companion_to_an_existing_managed_card() {
+    let fixture = fixture();
+    let components = write_managed_card(&fixture, free_port());
+    install_embed_model(&fixture);
+    let main = fs::read(components.join("omlx.yaml")).unwrap();
+    let child = spawn_with(&fixture, free_port(), free_port(), &[], "not-a-secret");
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("已自动绑定 embed"), "{stderr}");
+    assert_eq!(names(&components), ["omlx-embed.yaml", "omlx.yaml"]);
+    assert_eq!(fs::read(components.join("omlx.yaml")).unwrap(), main);
+}
+
+/// 补绑在读卡之前做完：同一次启动里 `GET roles` 就报告了绑定。本机装了真的 oMLX 时跳过（同本文件的主用例）。
+#[tokio::test]
+async fn the_embed_companion_is_loaded_by_the_very_start_that_added_it() {
+    if Path::new(idoris_upstream::omlx::engine::SYSTEM_APP_EXECUTABLE).exists() {
+        eprintln!("skipped: the real oMLX is installed and would be started");
+        return;
+    }
+    let fixture = fixture();
+    write_managed_card(&fixture, free_port());
+    install_embed_model(&fixture);
+    let port = free_port();
+    let mut child = spawn(&fixture, port, free_port());
+    // 引擎没装：门控降级放行之后才有完整的 Admin。
+    let deadline = Instant::now() + startup_wait::startup_observe_limit();
+    while wait_health(&mut child, port).await["phase"] != "degraded"
+        || status_of(port, "/admin/api/v1/roles", Some(SECRET)).await != 200
+    {
+        assert!(Instant::now() < deadline, "the gate never opened");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(embed_binding(port).await, "bge-m3-mlx-fp16");
+    stop(child);
+}
+
+/// `--test-isolated`，空的数据目录：旧状态在、模型也装好了，仍然不导入、不写卡；`/health` 是 200，启动密钥与 Admin 照常。
+#[tokio::test]
+async fn test_isolated_imports_nothing_and_configures_nothing() {
+    let fixture = fixture();
+    install_embed_model(&fixture);
+    let legacy = fixture
+        .home
+        .join("Library/Application Support/Agent24/idoris/data");
+    fs::create_dir_all(&legacy).unwrap();
+    seed_stored_key(&legacy);
+    let port = free_port();
+    let mut child = spawn_with(&fixture, port, free_port(), &["--test-isolated"], SECRET);
+    let health = wait_health(&mut child, port).await;
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["phase"], "degraded", "{health}");
+    assert_eq!(health["ready"], false);
+    assert_eq!(health["upstreams"], serde_json::json!([]));
+    assert!(health.get("daily_unbound_reason").is_none(), "{health}");
+    assert_eq!(status_of(port, "/v1/models", Some(SECRET)).await, 200);
+    assert_eq!(status_of(port, "/v1/models", None).await, 401);
+    assert_eq!(
+        status_of(port, "/v1/models", Some(STORED_KEY)).await,
+        401,
+        "旧库没有导入"
+    );
+    assert_eq!(embed_binding(port).await, serde_json::Value::Null);
+    let stderr = stop(child);
+    assert!(
+        stderr.contains("测试隔离模式（--test-isolated）"),
+        "{stderr}"
+    );
+    assert!(!fixture.data_dir.join("components").exists());
+    assert!(fixture.data_dir.join("idoris.sqlite3").exists());
+}
+
+/// `--test-isolated`，组件目录里已有托管卡和常驻的伴生卡：不拉起、不探测，请求也不转发（卡指向的端口上一个连接都没有），
+/// 目录原样。
+#[tokio::test]
+async fn test_isolated_ignores_the_cards_and_never_connects_to_their_endpoint() {
+    let fixture = fixture();
+    let engine = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    engine.set_nonblocking(true).unwrap();
+    let components = write_managed_card(&fixture, engine.local_addr().unwrap().port());
+    install_embed_model(&fixture);
+    let main = fs::read_to_string(components.join("omlx.yaml")).unwrap();
+    let mut resident: serde_json::Value = serde_yaml::from_str(&main).unwrap();
+    resident["provider"]["id"] = "resident".into();
+    resident["load_policy"] = serde_json::json!(
+        {"mode": "resident", "keepalive": {"pinned": true}, "admission": "coexist"}
+    );
+    resident["extensions"] =
+        serde_json::json!({"_degradation": "test", "idoris_role_models": {"daily": "m"}});
+    fs::write(
+        components.join("resident.yaml"),
+        serde_yaml::to_string(&resident).unwrap(),
+    )
+    .unwrap();
+
+    let port = free_port();
+    let mut child = spawn_with(&fixture, port, free_port(), &["--test-isolated"], SECRET);
+    let health = wait_health(&mut child, port).await;
+    assert_eq!(health["upstreams"], serde_json::json!([]));
+    for (path, body) in [
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model": "idoris/embed", "input": "hi"}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "idoris/daily", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ] {
+        let status = client()
+            .post(format!("http://127.0.0.1:{port}{path}"))
+            .bearer_auth(SECRET)
+            .json(&body)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, 503, "{path}");
+    }
+    stop(child);
+    // 连接会留在监听队列里：全程一个都没有。
+    assert_eq!(
+        engine.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(names(&components), ["omlx.yaml", "resident.yaml"]);
+    assert_eq!(
+        fs::read_to_string(components.join("omlx.yaml")).unwrap(),
+        main
+    );
 }

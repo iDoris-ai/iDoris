@@ -1,6 +1,6 @@
 # iDoris × Agent24 分工边界与接口数据规范
 
-> **文档修订 1.11（2026-12-30）**：新增 §2.15「数据保护」，只增不改：两个策略与审计管理接口、一个请求头、四个响应头和错误码 `restore_failed`。规则以 `docs/design/data-protection.md` 为准。wire 版本号随下一次发版再升，本修订不改 `CONTRACT_VERSION`。
+> **文档修订 1.11（2026-12-30）**：新增 §2.15「数据保护」，只增不改：两个策略与审计管理接口、一个请求头、四个响应头和错误码 `restore_failed`。规则以 `docs/design/data-protection.md` 为准。另补常驻服务启动的两处：自动绑定嵌入模型（§2.14 第 9 条、§2.11.3），与仅供自动化测试的启动参数 `--test-isolated`（§2.14 第 1 条）。wire 版本号随下一次发版再升，本修订不改 `CONTRACT_VERSION`。
 
 > **文档修订 1.10（wire 1.6.0，2026-12-30；iDoris v0.8.0）**：新增 §2.14「常驻服务启动（D1）」，只增不改：iDoris 作为 Agent24 通用「常驻服务」加载时的契约（依据设计文档 `docs/agent/plans/d1-resident-service.md`，与 Agent24 主会话定稿）。PR-A 含启动参数与 `data_dir`、启动密钥、单端口、就绪与退出（含父进程检查）、内存预算、旧状态导入与发布锁片段；PR-B 增补 §2.14 第 8、9 条：`PUT /admin/api/v1/roles/{role}` 改日常/深度模型、`GET /admin/api/v1/roles` 返回每个角色当前绑定、首次自动配置。wire 契约升到 1.6.0：`CONTRACT_VERSION` 随 PR-B 升为 `1.6.0`（Rust、TS 与 conformance 三处一致），新增 `reason_code` 取值 `role_switch_in_progress`（409）与 `role_persist_failed`（500）。随 iDoris v0.8.0 生效。不改变任何已冻结条款。
 
@@ -814,7 +814,7 @@ Content-Type: application/json
 
 #### 2.11.3 `/v1/embeddings`：`idoris/embed` 与 key 范围
 
-路由、鉴权、透传和 `local_only` 语义 v0.5.0 就已存在，缺的是默认安装下 oMLX 卡走不通：`/v1/embeddings` 只在 resident 卡里选候选，而默认 oMLX 卡是 `on_demand`，候选为空，返回 503。v0.6.0 用 §2.3 的伴生 resident 卡解决，行为约定如下：
+路由、鉴权、透传和 `local_only` 语义 v0.5.0 就已存在，缺的是默认安装下 oMLX 卡走不通：`/v1/embeddings` 只在 resident 卡里选候选，而默认 oMLX 卡是 `on_demand`，候选为空，返回 503。v0.6.0 用 §2.3 的伴生 resident 卡解决；常驻服务形式下，本机装好了 `bge-m3-mlx-fp16` 时 iDoris 启动时自动写这张伴生卡（§2.14 第 9 条），不用手工 `--bind`。行为约定如下：
 
 - **请求写 `model:"idoris/embed"`，数据 key 的 `allowed_roles` 含 `embed`。** Agent24 的本地数据 key 角色为 `daily`、`deep`、`embed`（R12-Q6，最小权限，不发全角色 key）。写具体模型名（如 Agent24 现在的 `bge-m3-mlx-fp16`）会被当作无角色请求，无角色请求要求 key 具备全部角色，否则 403 `role_forbidden`。
 - `local_only`：缺省即 `local_only`；只有可信本地卡（loopback、`local_only`、egress 只有 none 或 loopback）有资格；响应带 `X-iDoris-Served-Locality: loopback`，Agent24 的 embedding 客户端要求这个值。远程或局域网卡必须 `X-iDoris-Privacy: any` 且 key 允许 `any`；付费卡直接 503 `paid_proxy_unavailable`。多张 embedding 卡走现有的确定性选择管线，不做负载均衡。
@@ -974,6 +974,8 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的契约，iDoris v0.8.0
    | 内存预算 | 自己算，见下第 5 条 |
    | 引擎退出处理 | 退出时停掉自己拉起的引擎（`stop_on_exit = owned`） |
 
+   可选参数 `--test-isolated`（无值）**仅供自动化测试，正式环境不要用**：只能和上面三个必需参数一起给，重复或用在旧形式上报用法错误。带上它时不导入旧状态（第 6 条），不做首次自动配置与嵌入模型补绑（第 9 条），组件目录里的卡一律忽略（按空目录启动，目录不改动），所以不查找、不拉起、不探测任何引擎；端口、启动密钥、数据库、管理接口、父进程检查与停止流程照常。`/health` 返回 200，`phase` 为 `degraded`、`ready` 为 `false`、`upstreams` 为空数组，不带 `daily_unbound_reason`；需要模型的请求返回 503。启动日志有一行说明正处于测试隔离模式。
+
 2. **启动密钥**：Agent24 在 stdin 写一行「64 位小写 hex + `\n`」，然后关闭 stdin；iDoris 读到第一个换行就停。复用 `launcher_frame` 的读取限制：10 秒超时、长度上限。格式不对以用法错误退出，错误信息不回显密钥内容。密钥只放在内存里，不落库，每次启动都换新。数据面（除 `/health` 外）与 `/admin/*` 都接受 `Authorization: Bearer <密钥>`；数据面同时继续接受库里已有的 virtual key，导入的旧 key 仍然有效。`/health` 不鉴权。
 
 3. **单端口**：新路径只监听一个端口：`build_admin_app_with_engines` 的路由（本来就挂在 `/admin/` 与 `/admin/api/v1`）并到数据面上。新路径不写发现文件，不做登记 socket。云形态不变。
@@ -1001,6 +1003,8 @@ iDoris 作为 Agent24 通用「常驻服务」加载时的契约，iDoris v0.8.0
    在途请求：加载新模型期间绑定尚未切换，数据面请求仍按旧绑定路由；已经按旧绑定选卡、在途的请求继续在旧模型上完成，切换之后到达的请求按新绑定路由。任何失败都不改绑定，在途与后续请求都仍在原模型上。内存只够放下一个模型时，加载新模型会驱逐旧模型，此后若切换失败（例如写盘失败），绑定虽改回原值，旧模型已不在引擎里，之后的请求会重新冷加载旧模型。加载新模型这一段上限 190 秒（到点 504，绑定不变）；切换绑定和写回组件卡在这个期限之外、不会被中途取消，正常只需毫秒级。Agent24 客户端超时设 200 秒。`GET /admin/api/v1/roles` 在每个角色上新增当前绑定字段 `bound_model`：值为模型 id，未绑定为 `null`。
 
 9. **首次自动配置（PR-B）**：触发条件：组件目录里没有托管卡（在旧状态导入之后再判断）。触发时在打开组件目录、读卡之前**同步**完成：用进程内的 `setup omlx --managed` 逻辑生成托管卡，写到 `<data_dir>/components`。这一步只写文件、不连引擎：要找到并校验（含签名）oMLX 的 `omlx-cli`，正常不到 1 秒，签名首次校验约 6 秒，远低于 Agent24 的 60 秒就绪时限。失败（例如没装 oMLX）只在日志里记一行，不写任何文件，按现有组件目录继续启动。写好卡之后走正常启动：读卡、绑定端口（`/health` 返回 200）、由引擎管理器拉起引擎。`daily` 绑定 `recommend_chat` 的结果，但须该模型已安装，没安装就不绑；`deep` 留空。iDoris 不下载模型。`daily` 没有绑上时，`/health` 多一个字段 `daily_unbound_reason`（字符串）：推荐模型未安装是 `model_not_installed`，拿不到推荐是 `recommendation_unavailable`，推荐自己给出的原因原样照搬，首次配置失败时是 setup 的错误码；组件目录里已有非托管的 `omlx.yaml`、`subscription.yaml` 或伴生卡（用户自己写的，或导入来的旧卡）时，首次配置一个文件都不写、不覆盖它们，原因是 `unmanaged_cards_present`；绑上了或没有跑首次配置时这个字段不出现。引擎尚未就绪时，Agent24 按上第 4 条显示「准备中」；`daily_unbound_reason` 为 `model_not_installed` 时显示「缺模型」。
+
+   **自动绑定嵌入模型**：只认 `bge-m3-mlx-fp16`（Agent24 的向量库按它建），没装好就保持未绑定，不改绑别的嵌入模型，也不下载。每次启动在首次自动配置之后、读卡之前同步检查：组件目录里有 iDoris 托管的 oMLX 卡（刚写好的或以前就有的）、没有任何卡绑定 `embed`、`omlx-embed.yaml` 不存在、模型已装好（下载到一半的不算）时，新增伴生卡 `omlx-embed.yaml`（§2.3，endpoint 与主卡相同）并绑定 `embed`；只新增这一个文件，主卡与其他文件不变。没有托管卡的目录不动。与 `daily` 绑没绑上互不影响；写不成只记一行日志，照常启动；组件目录正被别的 `idoris setup` 锁着时不等待，这次跳过。模型是后来才装好的，下次启动时绑上。绑定结果看 `GET /admin/api/v1/roles` 里 `embed` 的 `bound_model`：绑了是模型 id，没绑是 `null`。
 
 ### 2.15 数据保护（修订 1.11，随下一次发版生效）
 

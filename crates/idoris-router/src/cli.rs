@@ -304,14 +304,18 @@ pub struct ResidentOptions {
     pub port: u16,
     /// 数据目录，必须是绝对路径。
     pub data_dir: std::path::PathBuf,
+    /// 可选的 `--test-isolated`：仅供自动化测试，不导入旧状态、不自动配置、不碰任何引擎。
+    pub test_isolated: bool,
 }
 
 fn parse_serve_resident(args: &[OsString]) -> Result<ResidentOptions, String> {
     let (mut port, mut data_dir, mut secret_stdin) = (None, None, false);
+    let mut test_isolated = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.to_str().ok_or_else(|| USAGE.to_string())? {
             "--launch-secret-stdin" if !secret_stdin => secret_stdin = true,
+            "--test-isolated" if !test_isolated => test_isolated = true,
             "--port" if port.is_none() => {
                 let value = it.next().and_then(|v| v.to_str()).ok_or(USAGE)?;
                 port = Some(parse_port(value)?);
@@ -327,7 +331,11 @@ fn parse_serve_resident(args: &[OsString]) -> Result<ResidentOptions, String> {
         }
     }
     match (port, data_dir, secret_stdin) {
-        (Some(port), Some(data_dir), true) => Ok(ResidentOptions { port, data_dir }),
+        (Some(port), Some(data_dir), true) => Ok(ResidentOptions {
+            port,
+            data_dir,
+            test_isolated,
+        }),
         _ => Err(USAGE.to_string()),
     }
 }
@@ -370,7 +378,7 @@ pub enum KeyCommand {
     Revoke(String),
 }
 
-const USAGE: &str = "用法: idoris [serve [--admin-token-stdin | --launcher-stdin]] | idoris serve --port <n> --data-dir <绝对路径> --launch-secret-stdin | idoris admin <status|backends|models|roles|runtimes> --token-stdin | idoris key issue --spec-stdin | idoris key list | idoris key revoke <key_id> | idoris control bootstrap --spec-stdin | idoris cloud pair [--label <设备名>] | idoris cloud status | idoris cloud unpair | idoris recommend --role chat --json [--allocated-budget-bytes <u64>] | idoris models local --json | idoris setup omlx --out-dir <dir> (--endpoint <url> [--api-key-stdin] | --auto [--api-key-stdin] | --managed) [--managed-port <n>] [--bind <role>=<model>]... [--load-mode on_demand|resident] [--force] [--no-probe] | idoris setup upstream --kind openai_compat --endpoint <url> --out-dir <dir> --bind <role>=<model>... [--id <id>] [--default] [--force]";
+const USAGE: &str = "用法: idoris [serve [--admin-token-stdin | --launcher-stdin]] | idoris serve --port <n> --data-dir <绝对路径> --launch-secret-stdin [--test-isolated] | idoris admin <status|backends|models|roles|runtimes> --token-stdin | idoris key issue --spec-stdin | idoris key list | idoris key revoke <key_id> | idoris control bootstrap --spec-stdin | idoris cloud pair [--label <设备名>] | idoris cloud status | idoris cloud unpair | idoris recommend --role chat --json [--allocated-budget-bytes <u64>] | idoris models local --json | idoris setup omlx --out-dir <dir> (--endpoint <url> [--api-key-stdin] | --auto [--api-key-stdin] | --managed) [--managed-port <n>] [--bind <role>=<model>]... [--load-mode on_demand|resident] [--force] [--no-probe] | idoris setup upstream --kind openai_compat --endpoint <url> --out-dir <dir> --bind <role>=<model>... [--id <id>] [--default] [--force]";
 
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let args = args.into_iter().collect::<Vec<_>>();
@@ -638,6 +646,7 @@ mod tests {
         let expected = Command::ServeResident(ResidentOptions {
             port: 18740,
             data_dir: "/var/idoris data".into(),
+            test_isolated: false,
         });
         for args in [
             vec![
@@ -679,10 +688,52 @@ mod tests {
             .unwrap(),
             Command::ServeResident(ResidentOptions {
                 port: 65535,
-                data_dir: "/d".into()
+                data_dir: "/d".into(),
+                test_isolated: false,
             })
         );
         assert!(USAGE.contains("--launch-secret-stdin"));
+    }
+
+    /// `--test-isolated` 是可选的无值开关：位置不限；缺任何一个必需参数、重复、带值、用在旧形式上都是用法错误。
+    #[test]
+    fn test_isolated_only_goes_with_the_complete_resident_form() {
+        let full = ["--port", "1", "--data-dir", "/d", "--launch-secret-stdin"];
+        for at in [0, 2, 4, 5] {
+            let mut args = vec!["serve"];
+            args.extend(&full[..at]);
+            args.push("--test-isolated");
+            args.extend(&full[at..]);
+            assert_eq!(
+                parse(&args).unwrap(),
+                Command::ServeResident(ResidentOptions {
+                    port: 1,
+                    data_dir: "/d".into(),
+                    test_isolated: true,
+                }),
+                "{args:?}"
+            );
+        }
+        for rest in [
+            vec!["--test-isolated"],
+            vec!["--launcher-stdin", "--test-isolated"],
+            vec!["--test-isolated", "--admin-token-stdin"],
+            vec!["--port", "1", "--data-dir", "/d", "--test-isolated"],
+            vec!["--port", "1", "--launch-secret-stdin", "--test-isolated"],
+            vec![
+                "--data-dir",
+                "/d",
+                "--launch-secret-stdin",
+                "--test-isolated",
+            ],
+            [&full[..], &["--test-isolated", "--test-isolated"]].concat(),
+            [&full[..], &["--test-isolated", "1"]].concat(),
+            [&full[..], &["--test-isolated=1"]].concat(),
+        ] {
+            let args = [&["serve"][..], &rest].concat();
+            assert_eq!(parse(&args).unwrap_err(), USAGE, "{args:?}");
+        }
+        assert!(USAGE.contains("[--test-isolated]"));
     }
 
     /// D1：缺参数、重复、`=` 写法、相对路径、端口越界、与旧 flag 混用都是用法错误。
