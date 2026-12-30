@@ -5,6 +5,8 @@
 //! Admin is read-only except for one restricted family (interface spec §2.11.4,
 //! IDORIS-CORE S6): `GET /admin/api/v1/upstreams` and `POST
 //! /admin/api/v1/upstreams/{id}/start|stop|restart`, implemented in [`upstreams`].
+//! D1 PR-B adds `PUT /admin/api/v1/roles/{daily|deep}` (switch the managed oMLX card's role
+//! binding), implemented in [`crate::roles`].
 
 mod upstreams;
 
@@ -20,7 +22,7 @@ use axum::{
     },
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::Serialize;
 use subtle::ConstantTimeEq;
@@ -262,6 +264,7 @@ pub fn build_admin_app_with_engines(
         .route("/backends", get(admin_backends))
         .route("/models", get(admin_models))
         .route("/roles", get(admin_roles))
+        .route("/roles/{role}", put(admin_switch_role))
         .route("/runtimes", get(admin_runtimes))
         .route("/upstreams", get(upstreams::list))
         .route("/upstreams/{id}/start", post(upstreams::start))
@@ -449,8 +452,18 @@ async fn admin_models(State(state): State<AdminHttpState>) -> Json<AdminModelsRe
     Json(models(&state.app).await)
 }
 
-async fn admin_roles() -> Json<AdminRolesResponse> {
-    Json(AdminRolesResponse(roles()))
+async fn admin_roles(State(state): State<AdminHttpState>) -> Json<AdminRolesResponse> {
+    Json(AdminRolesResponse(roles(&state.app)))
+}
+
+/// `PUT /admin/api/v1/roles/{role}`（D1 PR-B）：见 [`crate::roles`]。
+async fn admin_switch_role(
+    State(state): State<AdminHttpState>,
+    axum::extract::Path(role): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    crate::roles::switch(&state.app, &role, &headers, &body).await
 }
 
 async fn admin_runtimes(State(state): State<AdminHttpState>) -> Json<AdminRuntimesResponse> {
@@ -502,10 +515,25 @@ pub fn backends(state: &AppState) -> Vec<AdminBackend> {
         .collect()
 }
 
-/// Snapshot the stable public role contract only. The aliases are accepted
-/// model=idoris/<role> request names; they do not claim any configured or
-/// currently available model serves the role.
-pub fn roles() -> Vec<AdminRole> {
+/// Snapshot the stable public role contract. The aliases are accepted
+/// model=idoris/<role> request names; they do not claim any currently
+/// available model serves the role.
+///
+/// `bound_model`（wire 1.6.0）：这个角色此刻解析到的模型 id——按选卡用的同一份卡集（叠上共享绑定，
+/// [`AppState::role_bound_cards`]），托管 oMLX 主卡优先，其次第一张绑了这个角色的卡；都没有是 `null`。只是配置，不探测引擎。
+pub fn roles(state: &AppState) -> Vec<AdminRole> {
+    let cards = state.role_bound_cards();
+    let managed = state.role_bindings.provider_id();
+    let bindings: Vec<_> = cards
+        .iter()
+        .filter(|card| Some(card.provider.id.as_str()) == managed)
+        .chain(
+            cards
+                .iter()
+                .filter(|card| Some(card.provider.id.as_str()) != managed),
+        )
+        .filter_map(|card| crate::dispatch::role_models(card).ok())
+        .collect();
     ROLES
         .iter()
         .copied()
@@ -513,6 +541,9 @@ pub fn roles() -> Vec<AdminRole> {
             role: role.as_str().to_string(),
             aliases: vec![format!("idoris/{}", role.as_str())],
             catalog_role: role.is_catalog_role(),
+            bound_model: bindings
+                .iter()
+                .find_map(|models| models.get(role.as_str()).cloned()),
         })
         .collect()
 }
@@ -1717,7 +1748,7 @@ mod tests {
             ("decide", "idoris/decide", true),
             ("auto", "idoris/auto", false),
         ];
-        let snapshot = roles();
+        let snapshot = roles(&AppState::default());
 
         assert_eq!(snapshot.len(), expected.len());
         for (entry, (role, alias, catalog_role)) in snapshot.iter().zip(expected) {
@@ -1730,14 +1761,14 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!([
-                {"role":"fast","aliases":["idoris/fast"],"catalog_role":true},
-                {"role":"daily","aliases":["idoris/daily"],"catalog_role":true},
-                {"role":"deep","aliases":["idoris/deep"],"catalog_role":true},
-                {"role":"vision","aliases":["idoris/vision"],"catalog_role":true},
-                {"role":"embed","aliases":["idoris/embed"],"catalog_role":true},
-                {"role":"rerank","aliases":["idoris/rerank"],"catalog_role":true},
-                {"role":"decide","aliases":["idoris/decide"],"catalog_role":true},
-                {"role":"auto","aliases":["idoris/auto"],"catalog_role":false},
+                {"role":"fast","aliases":["idoris/fast"],"catalog_role":true,"bound_model":null},
+                {"role":"daily","aliases":["idoris/daily"],"catalog_role":true,"bound_model":null},
+                {"role":"deep","aliases":["idoris/deep"],"catalog_role":true,"bound_model":null},
+                {"role":"vision","aliases":["idoris/vision"],"catalog_role":true,"bound_model":null},
+                {"role":"embed","aliases":["idoris/embed"],"catalog_role":true,"bound_model":null},
+                {"role":"rerank","aliases":["idoris/rerank"],"catalog_role":true,"bound_model":null},
+                {"role":"decide","aliases":["idoris/decide"],"catalog_role":true,"bound_model":null},
+                {"role":"auto","aliases":["idoris/auto"],"catalog_role":false,"bound_model":null},
             ])
         );
     }

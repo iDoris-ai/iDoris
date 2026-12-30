@@ -167,7 +167,7 @@ pub fn policy_cards(
 /// Fallback for a card that doesn't declare its own `load_policy` — cards
 /// should normally declare one (interface spec §3.3); this only covers one
 /// that omits it, so a missing field doesn't turn into a panic/`expect`.
-fn default_load_policy() -> LoadPolicy {
+pub(crate) fn default_load_policy() -> LoadPolicy {
     LoadPolicy {
         mode: LoadMode::OnDemand,
         keepalive: Keepalive::IdleTtl { idle_ttl_s: 300 },
@@ -194,16 +194,20 @@ pub(crate) fn role_models(
     let models: std::collections::BTreeMap<String, String> =
         serde_json::from_value(value.clone()).map_err(|e| format!("idoris_role_models: {e}"))?;
     for (role, model) in &models {
-        if !ROLES.iter().any(|r| r.as_str() == role)
-            || model.trim().is_empty()
-            || model != model.trim()
-            || model.chars().any(char::is_control)
-            || !matches!(idoris_policy::parse_model_role(model), Ok(None))
-        {
+        if !ROLES.iter().any(|r| r.as_str() == role) || !is_valid_bound_model_id(model) {
             return Err(format!("invalid idoris_role_models binding for {role:?}"));
         }
     }
     Ok(models)
+}
+
+/// 角色绑定里一个模型 id 的字符规则（组件卡的 `idoris_role_models` 与 `PUT /admin/api/v1/roles/{role}` 共用）：非空、
+/// 首尾没有空白、没有控制字符，也不是 `idoris/<role>` 别名。
+pub(crate) fn is_valid_bound_model_id(model: &str) -> bool {
+    !model.trim().is_empty()
+        && model == model.trim()
+        && !model.chars().any(char::is_control)
+        && matches!(idoris_policy::parse_model_role(model), Ok(None))
 }
 
 // Subscription executes the authorized runtime's fixed model, not an HTTP
